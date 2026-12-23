@@ -215,6 +215,9 @@ void launch_split_q8_cols(const int8_t* q_in, const float* sc_in,
                           int8_t* q_left, float* sc_left,
                           int8_t* q_right, float* sc_right,
                           int N, int H, cudaStream_t st);
+void launch_mtp_lora_slots(const __nv_bfloat16* h0, const __nv_bfloat16* h_prev, const __nv_bfloat16* emb,
+                           const __nv_bfloat16* slot_pos, const __nv_bfloat16* A, const __nv_bfloat16* B,
+                           float* z, __nv_bfloat16* out, int H, int mode, float scale, cudaStream_t st);
 void launch_mtp_proxy_pack_rows(const MtpLmHeadView& lm,
                                 const int32_t* d_rows, const int32_t* d_toks, int n_rows,
                                 int32_t* d_dvocab, uint4* proxy_codes, __half2* proxy_scales, cudaStream_t st);

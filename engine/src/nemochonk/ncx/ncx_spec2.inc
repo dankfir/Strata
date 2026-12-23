@@ -207,6 +207,7 @@ struct Spec2Cfg {
     int mtp_probe_every = 24;    // while MTP loses, try it again this often
     double mtp_gate = 1.0;       // an MTP cycle is tried every cycle while its measured rate ratio vs plain is >= this (0 = always); NCX_SPEC_MTPGATE
     double mtp_margin = 0.015;   // MTP draft must beat a plain step by this much; NCX_SPEC_MTPMARGIN
+    bool mtp_pipeline = false;   // NCX_MTP_PIPELINE: remote draft-ahead during target verification
 };
 
 struct Spec2 {
@@ -235,10 +236,16 @@ struct Spec2 {
     int last_mtp_len = 0;
     double mtp_rate_ratio = 1.0;  // EMA of (MTP cycle tokens per ms) / (plain tokens per ms)
     int since_mtp = 0;
+    // Native MTP chain before cost-based truncation. Two look-ahead tokens can be produced while
+    // the trunk verifies; the carry is consumed only after an exact full-prefix + bonus match.
+    std::vector<int> mtp_full_chain;
+    bool carry_ready = false;
+    int carry_bonus = -1, carry_next = -1;
     struct Stats {
         uint64_t cycles = 0, emitted = 0;
         uint64_t used[3] = {0, 0, 0}, drafted[3] = {0, 0, 0}, accepted[3] = {0, 0, 0};
         uint64_t plain = 0, look_try = 0, look_found = 0, look_minlen = 0, look_Lsum = 0;
+        uint64_t pipeline_steps = 0, carry_used = 0, carry_hits = 0;
         double t_draft = 0, t_verify = 0;
     } st;
 
@@ -250,6 +257,7 @@ struct Spec2 {
         if (const char* v = std::getenv("NCX_SPEC_MTPMARGIN")) cfg.mtp_margin = std::atof(v);
         if (const char* v = std::getenv("NCX_SPEC_PROBE")) cfg.mtp_probe_every = std::max(1, std::atoi(v));
         if (const char* v = std::getenv("NCX_SPEC_MARGIN")) cfg.margin = std::atof(v);
+        if (const char* v = std::getenv("NCX_MTP_PIPELINE")) cfg.mtp_pipeline = std::atoi(v) != 0;
     }
 
     static uint64_t pkey(const int* p) {
@@ -272,6 +280,9 @@ struct Spec2 {
         plast = 0;
         prun = 0;
         if (pcur == 0) note_token(y0, true);
+        mtp_full_chain.clear();
+        carry_ready = false;
+        carry_bonus = carry_next = -1;
         st = Stats();
     }
     // the cursor follows the committed tokens; first==true is the request's first token
@@ -425,9 +436,11 @@ static void mtp_kv_only(Engine& e, const int* tok, const bf16* hidden, int N, bo
     const int cap = std::max(1, m.scratch_rows);
     for (int off = 0; off < N; off += cap) {
         const int n = std::min(cap, N - off);
-        e.embed_rows(tok + off, n);
+        e.mtp_prepare_embedding(tok + off, n);
+        const bf16* hloc = e.mtp_local_hidden(hidden + (size_t)off * H, (size_t)n);
+        Engine::MtpComputeScope compute_scope(e);
         nc_rmsnorm_bf16(e.d_emb, m.norm_e, m.pe, n, H, EPS, e.st);
-        nc_rmsnorm_bf16(hidden + (size_t)off * H, m.norm_h, m.ph, n, H, EPS, e.st);
+        nc_rmsnorm_bf16(hloc, m.norm_h, m.ph, n, H, EPS, e.st);
         e.qlin(m.lin_e, m.pe, n, m.u0_e);
         e.qlin(m.lin_h, m.ph, n, m.u0);
         nc_add_bf16(m.u0, m.u0_e, m.u0, (int64_t)n * H, e.st);
@@ -465,9 +478,9 @@ static void mtp_prefill_chunk(Engine& e, const int* prompt, int o, int T, int Pn
         if (have_prev && run_beg == o - 1) {
             // Batched catch-up: combine h_prev (cell o-1) + d_final_h[0..N-2] (cells o..run_end-1) into one batched slice
             const int N = run_end - run_beg;  // == T when run_end == o + T - 1
-            const int c0 = std::min(N, m.scratch_rows);
-            CK(cudaMemcpyAsync(m.u1, m.h_prev, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
-            if (c0 > 1) CK(cudaMemcpyAsync(m.u1 + H, e.d_final_h, (size_t)(c0 - 1) * H * 2, cudaMemcpyDeviceToDevice, e.st));
+            const int c0 = std::min(N, m.scratch_rows - (m.device != 0 ? 1 : 0));
+            e.mtp_copy_to_local(m.u1, m.h_prev, 1);
+            if (c0 > 1) e.mtp_copy_to_local(m.u1 + H, e.d_final_h, (size_t)(c0 - 1));
             mtp_kv_only(e, prompt + o, m.u1, c0);
             if (N > c0) mtp_kv_only(e, prompt + o + c0, e.d_final_h + (size_t)(c0 - 1) * H, N - c0);
         } else {
@@ -478,7 +491,7 @@ static void mtp_prefill_chunk(Engine& e, const int* prompt, int o, int T, int Pn
         m.mpos_lo = std::max(m.mpos_lo, c_end);
     }
     if (o + T - 1 >= first_cell - 1 || o + T == Pn) {
-        CK(cudaMemcpyAsync(m.h_prev, e.d_final_h + (size_t)(T - 1) * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
+        e.mtp_set_hprev(e.d_final_h + (size_t)(T - 1) * H);
         have_prev = true;
     }
 }
@@ -505,13 +518,15 @@ static void mtp_chain(Spec2& S, int y_cur, int rem, std::vector<int>& chain, std
     chain.push_back(pr1.tok);
     probs.push_back(pr1.prob);
 
-    const int max_d = std::max(1, std::min({e.acfg.mtp_max_depth, S.cfg.max_t - 1, rem - 1, 7}));
+    const int max_d = std::max(1, std::min({m.depth_limit(e.acfg.mtp_max_depth), S.cfg.max_t - 1, rem - 1, 7}));
     const int b0 = Spec2::prob_bin(pr1.prob);
     double run_cur = S.mp_q(0, b0);
     double E_cur = 1.0 + run_cur;
     const double q_hi = S.best_chain_q();
 
-    for (int d = 1; d < max_d; ++d) {
+    if (m.lora_enabled) {
+        e.mtp_lora_slots(pr1.tok, max_d - 1, chain, probs);
+    } else for (int d = 1; d < max_d; ++d) {
         if (chain.back() == EOS || probs.back() < m.dcut) break;
         // Exact renewal-reward gate: include already-spent draft time in both denominators so we don't
         // under-draft when marginal verify + step cost is small relative to total cycle time.
@@ -537,6 +552,10 @@ static void mtp_chain(Spec2& S, int y_cur, int rem, std::vector<int>& chain, std
 static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitted, bool& stop) {
     Engine& e = S.e;
     Engine::Mtp& m = e.mtp;
+    auto& mtp_full_chain = S.mtp_full_chain;
+    bool& carry_ready = S.carry_ready;
+    int& carry_bonus = S.carry_bonus;
+    int& carry_next = S.carry_next;
     const int EOS = 2;
     emitted.clear();
     stop = false;
@@ -546,6 +565,8 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
     ++S.st.cycles;
     ++S.tick;
     const double td0 = now_s();
+    double mtp_cycle_draft_ms = 0.0;  // serial draft cost only; overlapped extension is already inside verify wall time
+    mtp_full_chain.clear();
     Spec2::Cand c_pred, c_look;
     const bool calibrating = S.cn[1] < 4 && S.st.cycles <= 8;  // the first cycles run plain: they measure the cost of a step
     if (!calibrating && budget > 1) c_pred = S.cand_pred(plain_rate);
@@ -559,7 +580,17 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
     const bool look_strong = (c_look.src >= 0) &&
                              (!have_mtp || (c_look.match_len >= 6 && (int)c_look.toks.size() >= 3 && c_look.rate >= plain_rate * 1.45)
                                         || (c_look.match_len >= 8 && (int)c_look.toks.size() >= 4));
-    if (c_pred.src >= 0) {
+    if (carry_ready && (y_cur != carry_bonus || budget <= 1)) carry_ready = false;
+    if (carry_ready && y_cur == carry_bonus && budget > 1) {
+        chain.assign(1, carry_next);
+        src = 2;
+        S.last_mtp_len = 1;
+        S.last_b[0] = 0;
+        mtp_cell_done = true;       // the target-side anchor for y_cur was appended by the previous feedback
+        m.anchor_ready = false;
+        carry_ready = false;
+        ++S.st.carry_used;
+    } else if (c_pred.src >= 0) {
         chain = c_pred.toks;
         src = c_pred.src;
         bin = c_pred.bin;
@@ -577,6 +608,8 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
             mtp_chain(S, y_cur, budget, ch, pr);
             const double dt = 1e3 * (now_s() - t0);
             S.mtp_draft_ms = 0.8 * S.mtp_draft_ms + 0.2 * dt;
+            mtp_cycle_draft_ms = dt;
+            mtp_full_chain = ch;  // native DMTP chain only; suffix extension is not replayable draft state
             mtp_cell_done = true;
             const int mtp_len = (int)ch.size();
             // Free suffix tail extension: if the MTP chain is confident and re-enters prompt/history text,
@@ -657,6 +690,7 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
     vt[0] = y_cur;
     for (int i = 0; i < K; ++i) vt[(size_t)i + 1] = chain[(size_t)i];
     int am[8];
+    const bf16* verify_hidden = e.d_final_h;
     if (K == 0) {
         e.forward(vt.data(), 1);
         e.logits(0, 1);
@@ -665,8 +699,25 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
         e.record_hist = true;
         e.forward(vt.data(), K + 1);
         e.record_hist = false;
+        e.mtp_prefetch_verify_hidden(K + 1);
         e.logits(0, K + 1);
+        // Draft-ahead is legal only as a proposal: d[K] must later equal the target bonus, and
+        // d[K+1] is never emitted without its own target verification. Local embedding + proxy head
+        // keep these steps on the remote card while device 0 finishes forward + lm_head.
+        if (S.cfg.mtp_pipeline && !m.lora_enabled && m.remote_proxy && src == 2 && S.last_mtp_len == K &&
+            K > 0 && K <= (int)mtp_full_chain.size() && budget > K + 2) {
+            while ((int)mtp_full_chain.size() < K + 2 && (int)mtp_full_chain.size() < 7 && mtp_full_chain.back() != EOS) {
+                const int d = (int)mtp_full_chain.size();
+                const int prev_tok = mtp_full_chain.back();
+                const double ts = now_s();
+                const ncx::MtpProxyResult pr = e.mtp_draft_step(&prev_tok, m.mpos + d - 1, d + 1);
+                S.mtp_step_ms = 0.8 * S.mtp_step_ms + 0.2 * (1e3 * (now_s() - ts));
+                mtp_full_chain.push_back(pr.tok);
+                ++S.st.pipeline_steps;
+            }
+        }
         e.argmax_rows(K + 1, am);
+        verify_hidden = e.mtp_stage_verify_hidden(K + 1);
     }
     int n_acc = 0;
     while (n_acc < K && am[n_acc] == chain[(size_t)n_acc]) ++n_acc;
@@ -689,6 +740,15 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
         emitted.push_back(am[n_acc]);
         if (am[n_acc] == EOS) stop = true;
     }
+    carry_ready = false;
+    if (S.cfg.mtp_pipeline && m.remote_proxy && src == 2 && K > 0 && !stop &&
+        (int)emitted.size() + 1 < budget && n_acc == K && (int)mtp_full_chain.size() >= K + 2 &&
+        am[K] == mtp_full_chain[(size_t)K]) {
+        carry_bonus = am[K];
+        carry_next = mtp_full_chain[(size_t)K + 1];
+        carry_ready = true;
+        ++S.st.carry_hits;
+    }
     // accounting + estimates
     S.st.emitted += emitted.size();
     if (K == 0) ++S.st.plain;
@@ -696,6 +756,7 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
         ++S.st.used[src];
         S.st.drafted[src] += (uint64_t)K;
         S.st.accepted[src] += (uint64_t)n_acc;
+        if (src == 2) m.note_depth(K, n_acc, e.acfg.mtp_max_depth);
         // per-token acceptance bins (decay old counts a little so the estimates follow the text)
         auto upd = [&](Spec2::Bin& b) { b.acc = 0.98 * b.acc + n_acc; b.dr = 0.98 * b.dr + std::min(K, n_acc + 1); };
         if (src == 0) upd(S.pb[bin]);
@@ -708,7 +769,7 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
                 b.dr = 0.98 * b.dr + 1;
             }
             // MTP cycle rate against plain (draft time included)
-            const double cyc_ms = ms + S.mtp_draft_ms;
+            const double cyc_ms = ms + mtp_cycle_draft_ms;
             const double ratio = ((double)emitted.size() / cyc_ms) / plain_rate;
             S.mtp_rate_ratio = 0.9 * S.mtp_rate_ratio + 0.1 * ratio;
         }
@@ -721,14 +782,14 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
     // When n_acc > 0 and decoding continues, batch [chain[0..n_acc-1], bonus] into ONE mtp_kv_only call with save_last_anchor=true
     // so Pass 1 of the next cycle reuses (u0_anchor, x_attn_anchor) via g_reuse with zero redundant W_e/W_h/wk/wv work!
     if (have_mtp) {
-        CK(cudaMemcpyAsync(m.h_prev, e.d_final_h + (size_t)n_acc * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
+        e.mtp_set_hprev(verify_hidden + (size_t)n_acc * H);
         if (n_acc > 0 && !stop && (int)emitted.size() < budget) {
             int kt[8];
             for (int j = 0; j < n_acc; ++j) kt[j] = chain[(size_t)j];
             kt[n_acc] = am[n_acc];
-            mtp_kv_only(e, kt, e.d_final_h, n_acc + 1, /*save_last_anchor=*/true);
+            mtp_kv_only(e, kt, verify_hidden, n_acc + 1, /*save_last_anchor=*/true);
         } else {
-            if (n_acc > 0) mtp_kv_only(e, chain.data(), e.d_final_h, n_acc, /*save_last_anchor=*/false);
+            if (n_acc > 0) mtp_kv_only(e, chain.data(), verify_hidden, n_acc, /*save_last_anchor=*/false);
             m.anchor_ready = false;
         }
     }

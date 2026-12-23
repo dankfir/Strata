@@ -462,6 +462,70 @@ void launch_split_q8_cols(const int8_t* q_in, const float* sc_in,
 }
 
 // ------------------------------------------------------------------------------------------------
+// 5b. Native DMTP-5 rank-64 parallel continuation adapters.
+// A: [4, 64, 2H] BF16, B: [4, H, 64] BF16. Every slot shares the Pass-1 base hidden.
+// mode bit 0 swaps [anchor;embedding], bit 1 moves slot_pos to the output, bit 2 selects h_prev.
+// ------------------------------------------------------------------------------------------------
+__global__ void __launch_bounds__(256) k_mtp_lora_z(
+    const __nv_bfloat16* __restrict__ h0, const __nv_bfloat16* __restrict__ h_prev,
+    const __nv_bfloat16* __restrict__ emb, const __nv_bfloat16* __restrict__ slot_pos,
+    const __nv_bfloat16* __restrict__ A, float* __restrict__ z, int H, int mode) {
+    const int r = blockIdx.x, slot = blockIdx.y;
+    const int tid = threadIdx.x;
+    const bool swap = (mode & 1) != 0, pos_out = (mode & 2) != 0;
+    const __nv_bfloat16* anchor = (mode & 4) ? h_prev : h0;
+    const __nv_bfloat16* pos = (mode & 8) ? nullptr : slot_pos + (size_t)slot * H;
+    const __nv_bfloat16* arow = A + ((size_t)slot * 64 + r) * (2 * H);
+    float sum = 0.0f;
+    for (int j = tid; j < 2 * H; j += 256) {
+        const int c = (j < H) ? j : j - H;
+        const bool emb_side = (j < H) ? swap : !swap;
+        const __nv_bfloat16* base = emb_side ? emb : anchor;
+        float v = __bfloat162float(base[c]);
+        if (emb_side && pos && !pos_out) v += __bfloat162float(pos[c]);
+        sum = fmaf(v, __bfloat162float(arow[j]), sum);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
+    __shared__ float warps[8];
+    if ((tid & 31) == 0) warps[tid >> 5] = sum;
+    __syncthreads();
+    if (tid == 0) {
+        float total = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) total += warps[w];
+        z[(size_t)slot * 64 + r] = total;
+    }
+}
+
+__global__ void __launch_bounds__(256) k_mtp_lora_delta(
+    const __nv_bfloat16* __restrict__ h0, const __nv_bfloat16* __restrict__ slot_pos,
+    const __nv_bfloat16* __restrict__ B, const float* __restrict__ z,
+    __nv_bfloat16* __restrict__ out, int H, int mode, float scale) {
+    const int slot = blockIdx.x;
+    const bool pos_out = (mode & 2) != 0;
+    const __nv_bfloat16* pos = (mode & 8) ? nullptr : slot_pos + (size_t)slot * H;
+    for (int d = threadIdx.x; d < H; d += 256) {
+        const __nv_bfloat16* brow = B + ((size_t)slot * H + d) * 64;
+        const float* zs = z + (size_t)slot * 64;
+        float delta = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 64; ++r) delta = fmaf(__bfloat162float(brow[r]), zs[r], delta);
+        float v = __bfloat162float(h0[d]) + scale * delta;
+        if (pos && pos_out) v += __bfloat162float(pos[d]);
+        out[(size_t)slot * H + d] = __float2bfloat16(v);
+    }
+}
+
+void launch_mtp_lora_slots(const __nv_bfloat16* h0, const __nv_bfloat16* h_prev, const __nv_bfloat16* emb,
+                           const __nv_bfloat16* slot_pos, const __nv_bfloat16* A, const __nv_bfloat16* B,
+                           float* z, __nv_bfloat16* out, int H, int mode, float scale, cudaStream_t st) {
+    const dim3 grid(64, 4);
+    k_mtp_lora_z<<<grid, 256, 0, st>>>(h0, h_prev, emb, slot_pos, A, z, H, mode);
+    k_mtp_lora_delta<<<4, 256, 0, st>>>(h0, slot_pos, B, z, out, H, mode, scale);
+}
+
+// ------------------------------------------------------------------------------------------------
 // 6. Cleanroom 2-Bit Unshrunk Least-Squares Proxy Draft Head (K = 3072, 16K Base + 512 Ctx = 16896 rows)
 //    Packs directly from ncx-native lm_head (S8_K, S4_K, S3_K, MXFP4, or BF16) in FWHT-128 / native domain.
 //    Scores 528 tiles x 32 rows (~15.5 MiB L2-resident) with dp4a, then exact-rescores top-64 rows from lm_head.

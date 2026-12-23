@@ -891,13 +891,14 @@ void launch_gemv_q8f_write(const int8_t* q, const float* sc, const __nv_bfloat16
 void dm_set_global(bool on) { sm86q::g_dm_global = on; }
 void dm_init_slots(cudaStream_t second_st) {
     if (sm86q::dm_slots_ready()) return;
+    const int dev = sm86q::dm_device_index();
     for (int i = 0; i < 2; ++i) {
-        sm86q::DmSlot& s = sm86q::g_dm_slot[i];
+        sm86q::DmSlot& s = sm86q::g_dm_slots[dev][i];
         cudaMalloc(&s.xh, (size_t)8 * 12288);
         cudaMalloc(&s.xl, (size_t)8 * 12288);
         cudaMalloc(&s.xsc, (size_t)8 * 96 * sizeof(float));
     }
-    sm86q::g_dm_stream1 = second_st;
+    sm86q::g_dm_stream1[dev] = second_st;
 #if defined(STRATA_USE_HIP)
     (void)hipdedup::ensure_scratch();
 #endif

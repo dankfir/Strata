@@ -243,16 +243,28 @@ __global__ void __launch_bounds__(256) k_gemv_q8dg_gen(const int8_t* __restrict_
     }
 }
 
-// plane scratch: one slot per stream that runs trunk GEMVs (the mixer branch runs on a second stream beside the routed branch)
+// Plane scratch is per CUDA device and per stream. The mixer branch uses the second slot.
+// Keeping device state separate lets a remote MTP block use the same native sm86 GEMV path
+// without ever dereferencing the target model's device-0 scratch pointers.
 struct DmSlot { int8_t* xh = nullptr; int8_t* xl = nullptr; float* xsc = nullptr; };
-static DmSlot g_dm_slot[2];
-static cudaStream_t g_dm_stream1 = nullptr;
+static constexpr int DM_MAX_DEVICES = 64;
+static DmSlot g_dm_slots[DM_MAX_DEVICES][2];
+static cudaStream_t g_dm_stream1[DM_MAX_DEVICES] = {};
 static bool g_dm_global = true;
+static int dm_device_index() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= DM_MAX_DEVICES) return 0;
+    return dev;
+}
 static DmSlot& dm_slot_for(cudaStream_t st) {
-    DmSlot& s = (st == g_dm_stream1 && g_dm_stream1) ? g_dm_slot[1] : g_dm_slot[0];
+    const int dev = dm_device_index();
+    DmSlot& s = (st == g_dm_stream1[dev] && g_dm_stream1[dev]) ? g_dm_slots[dev][1] : g_dm_slots[dev][0];
     return s;
 }
-static bool dm_slots_ready() { return g_dm_slot[0].xh && g_dm_slot[1].xh; }
+static bool dm_slots_ready() {
+    const int dev = dm_device_index();
+    return g_dm_slots[dev][0].xh && g_dm_slots[dev][1].xh;
+}
 
 template <int KT, bool ACT, typename OutT>
 static void launch_dg_k(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, bool fwht, float cs, OutT* y, cudaStream_t st) {

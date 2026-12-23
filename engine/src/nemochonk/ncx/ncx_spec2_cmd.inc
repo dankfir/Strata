@@ -53,7 +53,7 @@ static int plain_generate(Engine& e, const std::vector<int>& prompt, int max_new
     return (int)out.size();
 }
 
-static int cmd_spec2(Engine& e, const std::string& prompts, int first, int max_prompts, int gen, const std::string& predict, bool no_mtp, bool no_look, bool no_pred) {
+static int cmd_spec2(Engine& e, const std::string& prompts, int first, int max_prompts, int gen, const std::string& predict, bool no_mtp, bool no_look, bool no_pred, const std::string& out_path) {
     std::ifstream f(prompts, std::ios::binary);
     std::stringstream ss;
     ss << f.rdbuf();
@@ -89,6 +89,8 @@ static int cmd_spec2(Engine& e, const std::string& prompts, int first, int max_p
     uint64_t ntp = 0, nts = 0, same = 0, cmp = 0, full_same = 0;
     double sum_td = 0, sum_tv = 0; uint64_t sum_cyc = 0, sum_em = 0, sum_pl = 0;
     int done = 0;
+    std::ostringstream dump;
+    if (!out_path.empty()) dump << "[\n";
     for (size_t pi = (size_t)first; pi < j.arr.size() && done < max_prompts; ++pi, ++done) {
         std::vector<int> ids;
         for (auto& v : j.arr[pi].get("ids")->arr) ids.push_back((int)v.i64());
@@ -113,7 +115,9 @@ static int cmd_spec2(Engine& e, const std::string& prompts, int first, int max_p
             S.set_prediction(pn);
         } else if (!file_pred.empty()) S.set_prediction(file_pred);
         else S.set_prediction({});
+        if (e.prof) { e.pacc.clear(); e.w_pairs = e.w_uniq = 0; e.ht_sync = e.ht_host = 0; e.ht_n = 0; }
         spec2_generate(e, S, ids, gen, o2);
+        if (e.prof) { e.pflush(); std::fprintf(stderr, "[prof] spec2 %s (%zu tokens):\n", id.c_str(), o2.size()); e.pprint((int)o2.size()); e.pacc.clear(); }
         double t2 = now_s();
         const double pf_spec = g_last_prefill_s;
         const double dp = (t1 - t0) - pf_plain, ds = (t2 - t1) - pf_spec;  // decode only: the prefill (same for both) is left out
@@ -121,6 +125,14 @@ static int cmd_spec2(Engine& e, const std::string& prompts, int first, int max_p
         while (k < o1.size() && k < o2.size() && o1[k] == o2[k]) ++k;
         tp += dp; ts += ds; ntp += o1.size(); nts += o2.size(); same += k; cmp += std::max(o1.size(), o2.size());
         if (o1 == o2) ++full_same;
+        if (!out_path.empty()) {
+            if (done) dump << ",\n";
+            dump << "  {\"index\":" << pi << ",\"plain\":[";
+            for (size_t i = 0; i < o1.size(); ++i) { if (i) dump << ','; dump << o1[i]; }
+            dump << "],\"spec\":[";
+            for (size_t i = 0; i < o2.size(); ++i) { if (i) dump << ','; dump << o2[i]; }
+            dump << "]}";
+        }
         const auto& st = S.st;
         sum_td += st.t_draft; sum_tv += st.t_verify; sum_cyc += st.cycles; sum_em += st.emitted; sum_pl += st.plain;
         std::printf("SPEC2 %-18s plain %3zu tok %.3fs (%.1f t/s) | spec %3zu tok %.3fs (%.1f t/s) x%.2f | identical %s (prefix %zu/%zu) | cycles %llu tau %.2f plain-cycles %llu | "
@@ -130,6 +142,9 @@ static int cmd_spec2(Engine& e, const std::string& prompts, int first, int max_p
                     (unsigned long long)st.plain, (unsigned long long)st.used[0], (unsigned long long)st.accepted[0], (unsigned long long)st.drafted[0],
                     (unsigned long long)st.used[1], (unsigned long long)st.accepted[1], (unsigned long long)st.drafted[1], (unsigned long long)st.look_try, (unsigned long long)st.look_found, (unsigned long long)st.look_minlen, st.look_minlen ? (double)st.look_Lsum / (double)st.look_minlen : 0.0,
                     (unsigned long long)st.used[2], (unsigned long long)st.accepted[2], (unsigned long long)st.drafted[2]);
+        if (S.cfg.mtp_pipeline)
+            std::printf("SPEC2 PIPELINE steps %llu, carry hits %llu, used %llu\n",
+                        (unsigned long long)st.pipeline_steps, (unsigned long long)st.carry_hits, (unsigned long long)st.carry_used);
         std::fflush(stdout);
     }
     std::printf("SPEC2 TOTAL plain %.1f tok/s, spec %.1f tok/s (x%.2f); outputs identical for %llu of %d prompts; window cost ms: ", ntp / tp, nts / ts, (nts / ts) / (ntp / tp),
@@ -138,5 +153,11 @@ static int cmd_spec2(Engine& e, const std::string& prompts, int first, int max_p
     std::printf("\n");
     std::printf("SPEC2 CYCLES %llu (plain %llu), tau %.2f, draft %.2f ms/cycle, verify %.2f ms/cycle\n", (unsigned long long)sum_cyc, (unsigned long long)sum_pl,
                 sum_cyc ? (double)sum_em / (double)sum_cyc : 0.0, sum_cyc ? 1e3 * sum_td / (double)sum_cyc : 0.0, sum_cyc ? 1e3 * sum_tv / (double)sum_cyc : 0.0);
+    if (!out_path.empty()) {
+        dump << "\n]\n";
+        std::ofstream df(out_path, std::ios::binary | std::ios::trunc);
+        df << dump.str();
+        if (!df) { std::fprintf(stderr, "spec2: cannot write %s\n", out_path.c_str()); return 2; }
+    }
     return full_same == (uint64_t)done ? 0 : 3;
 }

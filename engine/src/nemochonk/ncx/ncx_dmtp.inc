@@ -40,14 +40,43 @@ bool Engine::load_dmtp(const std::string& path) {
     std::string err;
     if (!m.pack.open(path, err)) { std::fprintf(stderr, "dmtp5 open: %s\n", err.c_str()); return false; }
     if (!m.pack.read_sec1(err)) { std::fprintf(stderr, "dmtp5 read: %s\n", err.c_str()); return false; }
+    // MTP-owned stream + cuBLAS on `device`. When the block runs on a second card the trunk
+    // engine keeps its own device-0 resources, so load_dmtp owns these instead of reusing st/cb.
+    if (m.device != 0) {
+        DeviceGuard g(m.device);
+        CK(cudaStreamCreateWithFlags(&m.s_mtp, cudaStreamNonBlocking));
+        CK(cudaStreamCreateWithFlags(&m.s_mtp2, cudaStreamNonBlocking));
+        CK(cudaEventCreateWithFlags(&m.ev_mtp_fork, cudaEventDisableTiming));
+        CK(cudaEventCreateWithFlags(&m.ev_mtp_join, cudaEventDisableTiming));
+        if (cublasCreate(&m.cb_mtp) != CUBLAS_STATUS_SUCCESS) {
+            std::fprintf(stderr, "dmtp5: cublasCreate on device %d failed\n", m.device);
+            return false;
+        }
+        cublasSetStream(m.cb_mtp, m.s_mtp);
+    } else {
+        m.s_mtp = st;
+        m.cb_mtp = cb;
+    }
+    m.verify_overlap = m.device != 0 && (!std::getenv("NCX_MTP_VERIFY_OVERLAP") || std::atoi(std::getenv("NCX_MTP_VERIFY_OVERLAP")) != 0);
+    m.verify_staged = false;
+    if (m.device != 0) {
+        CK(cudaStreamCreateWithFlags(&m.s_verify, cudaStreamNonBlocking));
+        CK(cudaEventCreateWithFlags(&m.ev_verify, cudaEventDisableTiming));
+    }
     double t0 = now_s();
     size_t fb_before = 0, tb_before = 0;
-    ncx_mem_info(&fb_before, &tb_before);
+    { DeviceGuard g_mem(m.device); ncx_mem_info(&fb_before, &tb_before); }
     const size_t used_before = tb_before - fb_before;
 
-    const double budget_gib = (vram_cap_gib > 0 ? std::min(vram_cap_gib, tb_before / 1073741824.0) : tb_before / 1073741824.0);
+    const double budget_gib = (m.device == 0 && vram_cap_gib > 0 ? std::min(vram_cap_gib, tb_before / 1073741824.0) : tb_before / 1073741824.0);
     m.hot_experts = default_mtp_hot_experts(budget_gib);
+    // A dedicated drafter does not steal slots from the trunk's expert pool. All 512 experts take only
+    // ~1.06 GiB including MTP state on sm86, so use them when the remote card has ample free memory.
+    if (m.device != 0 && !std::getenv("NCX_MTP_HOT_EXPERTS") && fb_before >= ((size_t)2 << 30)) m.hot_experts = NEXP;
     m.router_mode = std::getenv("NCX_MTP_ROUTER_MODE") ? std::atoi(std::getenv("NCX_MTP_ROUTER_MODE")) : 0;
+    m.lora_enabled = std::getenv("NCX_MTP_LORA") && std::atoi(std::getenv("NCX_MTP_LORA")) != 0;
+    m.lora_mode = std::getenv("NCX_MTP_LORA_MODE") ? std::atoi(std::getenv("NCX_MTP_LORA_MODE")) : 0;
+    m.lora_scale = std::getenv("NCX_MTP_LORA_SCALE") ? (float)std::atof(std::getenv("NCX_MTP_LORA_SCALE")) : 1.0f;
     m.topk = std::getenv("NCX_MTP_TOPK") ? std::max(1, std::min(TOPK, std::atoi(std::getenv("NCX_MTP_TOPK"))))
                                          : ((m.hot_experts >= NEXP || m.router_mode == 1) ? TOPK : 6);
     {
@@ -59,6 +88,17 @@ bool Engine::load_dmtp(const std::string& path) {
         m.W_mtp = wp2;
     }
 
+    // Remote first cut uses <=8-row native GEMV chunks, avoiding the process-global device-0 PP workspace.
+    m.scratch_rows = std::max(8, std::min(Tmax, 128));
+    if (m.device != 0) m.scratch_rows = 8;
+    const size_t T = (size_t)m.scratch_rows;
+    const size_t mtp_wscratch = std::max({(size_t)H * (2 * H), (size_t)H * (ATT_HEADS * ATT_HD), (size_t)IDIM * H});
+    m.sc.alloc(m.device, T, emb_row_bytes, mtp_wscratch);
+    m.sc.fill_constants(pack.e8p);
+
+    int n_loaded_exp = 0;
+    size_t mtp_exp_bytes = 0;
+    { MtpComputeScope g_blk(*this);  // MTP upload/decode/weights/KV/experts on `device`
     P = &m.pack;
     m.norm_e = up_bf16("mtp_norm_e.weight", 1, H);
     m.norm_h = up_bf16("mtp_norm_h.weight", 1, H);
@@ -76,8 +116,8 @@ bool Engine::load_dmtp(const std::string& path) {
         m.lin_e.sc = dalloc<float>((size_t)H * (H / 64));
         m.lin_h.q = dalloc<int8_t>((size_t)H * H);
         m.lin_h.sc = dalloc<float>((size_t)H * (H / 64));
-        ncx::launch_split_q8_cols(lin_full.q, lin_full.sc, m.lin_e.q, m.lin_e.sc, m.lin_h.q, m.lin_h.sc, H, H, st);
-        CK(cudaStreamSynchronize(st));
+        ncx::launch_split_q8_cols(lin_full.q, lin_full.sc, m.lin_e.q, m.lin_e.sc, m.lin_h.q, m.lin_h.sc, H, H, m.s_mtp);
+        CK(cudaStreamSynchronize(m.s_mtp));
         CK(cudaFree(lin_full.q));
         CK(cudaFree(lin_full.sc));
     }
@@ -107,10 +147,15 @@ bool Engine::load_dmtp(const std::string& path) {
     l.up = up_bf16(p + "routed_expert_up_proj.weight", H, LAT);
     l.sh_w1 = up_q(p + "shared_experts.w1.weight", IDIM, H);
     l.sh_w2 = up_q(p + "shared_experts.w2.weight", H, IDIM);
-    // Omit 4-slot LoRA / LiteTree adapter tensors (~6.2 MiB saved): chained autoregressive depth 2-3 runs directly on mtp_layers.0!
-    // Hot-64 MXFP4-only MTP experts (~204 MiB instead of 939 MiB, zero S2_E8P / FWHT in MTP)
-    int n_loaded_exp = 0;
-    size_t mtp_exp_bytes = 0;
+    if (m.lora_enabled) {
+        m.d_slot_pos = up_bf16("dmtp5.slot_pos_emb", 4, H);
+        m.d_lora_A = up_bf16("dmtp5.lora_A", 4 * 64, 2 * H);
+        m.d_lora_B = up_bf16("dmtp5.lora_B", 4 * H, 64);
+        m.d_lora_h = dalloc<bf16>((size_t)4 * H);
+        m.d_lora_z = dalloc<float>((size_t)4 * 64);
+    }
+    // The legacy chained path omits these adapters and repeatedly runs mtp_layers.0. The native
+    // parallel path above uses the pack's actual BF16 continuation weights and adds only ~6.2 MiB.
     {
         if (m.pack.experts.size() != (size_t)NEXP) {
             std::fprintf(stderr, "dmtp5: expected %d experts, found %zu\n", NEXP, m.pack.experts.size());
@@ -196,6 +241,8 @@ bool Engine::load_dmtp(const std::string& path) {
         m.d_exp = dalloc<ncx::ExpDesc>(tab.size());
         CK(cudaMemcpy(m.d_exp, tab.data(), tab.size() * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice));
     }
+    if (d_stage) { CK(cudaFree(d_stage)); d_stage = nullptr; stage_cap = 0; }  // MTP-local upload scratch
+    }  // end MtpComputeScope: back on device 0 for the proxy head (which reads the target lm_head)
     P = &pack;
     // Build the 15.47 MiB L2-resident 2-bit unshrunk proxy draft head (16,384 Base + 512 Dynamic Context)
     // directly from target lm_head (S8_K, S4_K, S3_K, MXFP4, or BF16; replaces the 192 MiB BF16 32K draft head!).
@@ -257,9 +304,47 @@ bool Engine::load_dmtp(const std::string& path) {
         CK(cudaStreamSynchronize(st));
         CK(cudaFree(d_base_toks));
     }
+    // Keep the complete draft head on the remote card when the target uses S8_K. Besides the small
+    // 2-bit proxy tables, exact top-64 rescore reads output.weight; copy that immutable S8_K matrix
+    // as well so no draft step needs the trunk device, its stream, or a cross-card hidden round trip.
+    m.remote_proxy = m.device != 0 && lm_head.code == ncx::C_S8_K && lm_head.q && lm_head.sc &&
+                     std::getenv("NCX_MTP_REMOTE_PROXY") && std::atoi(std::getenv("NCX_MTP_REMOTE_PROXY")) != 0;
+    if (m.remote_proxy) {
+        {
+            DeviceGuard g(m.device);
+            m.r_dvocab = mc_alloc<int32_t>((size_t)Mtp::PROXY_ROWS);
+            m.r_proxy_codes = mc_alloc<uint4>((size_t)Mtp::PROXY_TILES * 48 * 32);
+            m.r_proxy_scales = mc_alloc<__half2>((size_t)Mtp::PROXY_TILES * 48 * 32);
+            m.r_lm_q = mc_alloc<int8_t>((size_t)VOCAB * H);
+            m.r_lm_sc = mc_alloc<float>((size_t)VOCAB * (H / 64));
+            m.r_proxy_xrot = mc_alloc<float>((size_t)H);
+            m.r_proxy_act = mc_alloc<ncx::MtpActBlk32>(96);
+            m.r_proxy_tm = mc_alloc<float>((size_t)Mtp::PROXY_TILES);
+            m.r_proxy_tz = mc_alloc<float>((size_t)Mtp::PROXY_TILES);
+            m.r_proxy_cval = mc_alloc<float>((size_t)Mtp::PROXY_TILES * 4);
+            m.r_proxy_crow = mc_alloc<int32_t>((size_t)Mtp::PROXY_TILES * 4);
+            m.r_proxy_out = mc_alloc<ncx::MtpProxyResult>(1);
+        }
+        std::vector<uint8_t> bounce((size_t)64 << 20);
+        auto clone_to_remote = [&](const void* src, void* dst, size_t bytes) {
+            for (size_t off = 0; off < bytes;) {
+                const size_t n = std::min(bounce.size(), bytes - off);
+                CK(cudaMemcpy(bounce.data(), (const uint8_t*)src + off, n, cudaMemcpyDeviceToHost));
+                {
+                    DeviceGuard g(m.device);
+                    CK(cudaMemcpy((uint8_t*)dst + off, bounce.data(), n, cudaMemcpyHostToDevice));
+                }
+                off += n;
+            }
+        };
+        clone_to_remote(m.d_dvocab, m.r_dvocab, (size_t)Mtp::PROXY_ROWS * sizeof(int32_t));
+        clone_to_remote(m.d_proxy_codes, m.r_proxy_codes, (size_t)Mtp::PROXY_TILES * 48 * 32 * sizeof(uint4));
+        clone_to_remote(m.d_proxy_scales, m.r_proxy_scales, (size_t)Mtp::PROXY_TILES * 48 * 32 * sizeof(__half2));
+        clone_to_remote(lm_head.q, m.r_lm_q, (size_t)VOCAB * H * sizeof(int8_t));
+        clone_to_remote(lm_head.sc, m.r_lm_sc, (size_t)VOCAB * (H / 64) * sizeof(float));
+    }
     m.pack.release_sec1();
-    m.scratch_rows = std::max(8, std::min(Tmax, 128));
-    const size_t T = (size_t)m.scratch_rows;
+    { DeviceGuard g_act(m.device);  // MTP activations + block scratch on `device`
     m.pe = dalloc<bf16>(T * H);
     m.ph = dalloc<bf16>(T * H);
     m.u0_e = dalloc<bf16>(T * H);
@@ -270,6 +355,7 @@ bool Engine::load_dmtp(const std::string& path) {
     m.out_b = dalloc<bf16>(H);
     m.u0_anchor = dalloc<bf16>(H);
     m.x_attn_anchor = dalloc<bf16>(H);
+    }
 #if defined(STRATA_USE_HIP)
     // On HIP, MTP hipGraphs are ON by default (cuts ~105 WDDM/ROCm launches per draft cycle); dual-stream remains opt-in until A/B-proven per gen.
     if (const char* mg = std::getenv("NCX_MTP_GRAPH")) m.mtp_graphs_on = (std::atoi(mg) != 0);
@@ -291,16 +377,22 @@ bool Engine::load_dmtp(const std::string& path) {
     m.d_gdp_commit = dalloc<ncx::GdpCommitDesc>(cdesc.size());
     CK(cudaMemcpy(m.d_gdp_commit, cdesc.data(), cdesc.size() * sizeof(ncx::GdpCommitDesc), cudaMemcpyHostToDevice));
     if (!d_amax_id) { d_amax_id = dalloc<int32_t>(8); d_amax_val = dalloc<float>(8); }
+    m.d_hidden_stage = dalloc<bf16>(H);  // device-0 staging: MTP block's final hidden row for the proxy head
     m.dcut = acfg.dcut;
+    m.depth_adaptive = m.device != 0 && std::getenv("NCX_MTP_DEPTH") == nullptr;
+    m.depth_cap = m.depth_adaptive ? (m.hot_experts >= NEXP ? std::min(3, acfg.mtp_max_depth) : 1) : acfg.mtp_max_depth;
+    m.depth_cycles = m.depth_drafted = m.depth_accepted = 0;
     m.loaded = true;
     size_t fb_after = 0, tb_after = 0;
-    ncx_mem_info(&fb_after, &tb_after);
+    { DeviceGuard g_mem(m.device); ncx_mem_info(&fb_after, &tb_after); }
     const double mtp_delta_mib = ((double)(tb_after - fb_after) - (double)used_before) / 1048576.0;
-    std::fprintf(stderr, "[ncx] DMTP-5 loaded: %d/%d experts (%.1f MiB, top_k=%d, rmode=%d), 2b proxy %d+%d (%.1f MiB), INT8 KV ring W=%d (%.1f MiB), zero-history gdp_commit (%d GDP layers, %.1f MiB), total delta %.1f MiB (%.3f GiB) in %.1fs\n",
+    std::fprintf(stderr, "[ncx] DMTP-5 device %d loaded: %d/%d experts (%.1f MiB, top_k=%d, rmode=%d), 2b proxy %d+%d (%.1f MiB), INT8 KV ring W=%d (%.1f MiB), zero-history gdp_commit (%d GDP layers, %.1f MiB), device delta %.1f MiB (%.3f GiB) in %.1fs, local-head=%s\n",
+                 m.device,
                  n_loaded_exp, NEXP, mtp_exp_bytes / 1048576.0, m.topk, m.router_mode, Mtp::PROXY_BASE, Mtp::PROXY_CTX,
                  ((double)Mtp::PROXY_TILES * 48.0 * 32.0 * 20.0) / 1048576.0, m.W_mtp,
                  ((size_t)m.W_mtp * (ATT_HD * 2 + 8)) / 1048576.0, m.n_gdp_commit,
-                 (double)m.n_gdp_commit * HIST_SLOTS * GDP_FUSED * 2.0 / 1048576.0, mtp_delta_mib, mtp_delta_mib / 1024.0, now_s() - t0);
+                 (double)m.n_gdp_commit * HIST_SLOTS * GDP_FUSED * 2.0 / 1048576.0, mtp_delta_mib, mtp_delta_mib / 1024.0, now_s() - t0,
+                 m.remote_proxy ? "on" : "off");
     return true;
 }
 
@@ -318,6 +410,11 @@ void Engine::mtp_begin_request(const int* prompt, int n) {
     m.pend_rows.clear();
     m.pend_toks.clear();
     CK(cudaMemsetAsync(m.d_dvocab + Mtp::PROXY_BASE, 0xFF, (size_t)Mtp::PROXY_CTX * sizeof(int32_t), st));
+    if (m.remote_proxy) {
+        DeviceGuard g(m.device);
+        CK(cudaMemsetAsync(m.r_dvocab + Mtp::PROXY_BASE, 0xFF, (size_t)Mtp::PROXY_CTX * sizeof(int32_t), m.s_mtp));
+        CK(cudaStreamSynchronize(m.s_mtp));
+    }
     // Walk backwards from the end of the prompt to keep the latest <= 384 unique out-of-Tier-0 tokens
     for (int i = n - 1; i >= 0 && m.ctx_prompt_used < Mtp::PROXY_PROMPT; --i) {
         const int tok = prompt[i];
@@ -356,13 +453,163 @@ void Engine::mtp_flush_ctx() {
     CK(cudaMemcpyAsync(m.d_ctx_toks, m.h_ctx_toks, (size_t)n * sizeof(int32_t), cudaMemcpyHostToDevice, st));
     ncx::launch_mtp_proxy_pack_rows(make_lm_view(lm_head), m.d_ctx_rows, m.d_ctx_toks, n,
                                     m.d_dvocab, m.d_proxy_codes, m.d_proxy_scales, st);
+    if (m.remote_proxy) {
+        // A proxy row is interleaved across its 32-token tile. Mirror only dirty tiles rather than
+        // the whole 30.5 MiB table; a normal decode cycle touches one or a handful of these tiles.
+        std::vector<int> tiles;
+        for (int row : m.pend_rows) tiles.push_back(row / 32);
+        std::sort(tiles.begin(), tiles.end());
+        tiles.erase(std::unique(tiles.begin(), tiles.end()), tiles.end());
+        constexpr size_t NT = 48 * 32;
+        constexpr size_t CB = NT * sizeof(uint4), SB = NT * sizeof(__half2), IB = 32 * sizeof(int32_t);
+        constexpr size_t CHUNK = CB + SB + IB;
+        std::vector<uint8_t> stage(tiles.size() * CHUNK);
+        {
+            DeviceGuard g0(0);
+            for (size_t i = 0; i < tiles.size(); ++i) {
+                const int tile = tiles[i];
+                uint8_t* dst = stage.data() + i * CHUNK;
+                CK(cudaMemcpyAsync(dst, m.d_proxy_codes + (size_t)tile * NT, CB, cudaMemcpyDeviceToHost, st));
+                CK(cudaMemcpyAsync(dst + CB, m.d_proxy_scales + (size_t)tile * NT, SB, cudaMemcpyDeviceToHost, st));
+                CK(cudaMemcpyAsync(dst + CB + SB, m.d_dvocab + (size_t)tile * 32, IB, cudaMemcpyDeviceToHost, st));
+            }
+            CK(cudaStreamSynchronize(st));
+        }
+        {
+            DeviceGuard g(m.device);
+            for (size_t i = 0; i < tiles.size(); ++i) {
+                const int tile = tiles[i];
+                const uint8_t* src = stage.data() + i * CHUNK;
+                CK(cudaMemcpyAsync(m.r_proxy_codes + (size_t)tile * NT, src, CB, cudaMemcpyHostToDevice, m.s_mtp));
+                CK(cudaMemcpyAsync(m.r_proxy_scales + (size_t)tile * NT, src + CB, SB, cudaMemcpyHostToDevice, m.s_mtp));
+                CK(cudaMemcpyAsync(m.r_dvocab + (size_t)tile * 32, src + CB + SB, IB, cudaMemcpyHostToDevice, m.s_mtp));
+            }
+            CK(cudaStreamSynchronize(m.s_mtp));
+        }
+    }
     m.pend_rows.clear();
     m.pend_toks.clear();
+}
+
+static int mtp_pointer_device(const void* p) {
+    if (!p) return -1;
+    cudaPointerAttributes a{};
+    if (cudaPointerGetAttributes(&a, p) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return -1;
+    }
+    return a.device;
+}
+
+// Correctness-first cross-device BF16 copy. Pinned staging works with or without P2P and preserves
+// every hidden bit. Synchronizing before host-buffer reuse is intentional for this remote-sync stage.
+void Engine::mtp_copy_to_local(bf16* dst, const bf16* src, size_t rows) {
+    Mtp& m = mtp;
+    const size_t bytes = rows * H * sizeof(bf16);
+    if (!bytes || dst == src) return;
+    if (m.device == 0) { CK(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, st)); return; }
+    if (rows > (size_t)m.scratch_rows) { std::fprintf(stderr, "mtp local copy: %zu rows > scratch %d\n", rows, m.scratch_rows); std::exit(2); }
+    if (mtp_pointer_device(src) == m.device) {
+        DeviceGuard g(m.device);
+        CK(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, m.s_mtp));
+        return;
+    }
+    CK(cudaMemcpyAsync(m.sc.h_hidden, src, bytes, cudaMemcpyDeviceToHost, st));
+    CK(cudaStreamSynchronize(st));
+    {
+        DeviceGuard g(m.device);
+        CK(cudaMemcpyAsync(dst, m.sc.h_hidden, bytes, cudaMemcpyHostToDevice, m.s_mtp));
+        CK(cudaStreamSynchronize(m.s_mtp));
+    }
+}
+
+void Engine::mtp_copy_to_main(bf16* dst, const bf16* src, size_t rows) {
+    Mtp& m = mtp;
+    const size_t bytes = rows * H * sizeof(bf16);
+    if (!bytes || dst == src) return;
+    if (m.device == 0) { CK(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, st)); return; }
+    if (rows > (size_t)m.scratch_rows) { std::fprintf(stderr, "mtp main copy: %zu rows > scratch %d\n", rows, m.scratch_rows); std::exit(2); }
+    if (mtp_pointer_device(src) == 0) { CK(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, st)); return; }
+    {
+        DeviceGuard g(m.device);
+        CK(cudaMemcpyAsync(m.sc.h_hidden, src, bytes, cudaMemcpyDeviceToHost, m.s_mtp));
+        CK(cudaStreamSynchronize(m.s_mtp));
+    }
+    CK(cudaMemcpyAsync(dst, m.sc.h_hidden, bytes, cudaMemcpyHostToDevice, st));
+    CK(cudaStreamSynchronize(st));
+}
+
+// d_final_h is complete before logits(). Copy the whole small verify window on an independent
+// device-0 stream while the trunk stream computes logits and argmax. This does not predict n_acc:
+// the accepted row is selected only after verification, so the greedy dependency graph is unchanged.
+void Engine::mtp_prefetch_verify_hidden(int rows) {
+    Mtp& m = mtp;
+    m.verify_staged = false;
+    if (!m.verify_overlap || rows <= 0 || rows > m.scratch_rows) return;
+    CK(cudaEventRecord(m.ev_verify, st));
+    CK(cudaStreamWaitEvent(m.s_verify, m.ev_verify, 0));
+    CK(cudaMemcpyAsync(m.sc.h_verify, d_final_h, (size_t)rows * H * sizeof(bf16), cudaMemcpyDeviceToHost, m.s_verify));
+    m.verify_staged = true;
+}
+
+// Finish the overlapped D2H, then stage all rows once on the drafter. The same device-local buffer
+// backs both accepted-token catch-up and h_prev, avoiding two separate synchronous cross-card paths.
+const bf16* Engine::mtp_stage_verify_hidden(int rows) {
+    Mtp& m = mtp;
+    if (!m.verify_staged) return d_final_h;
+    CK(cudaStreamSynchronize(m.s_verify));
+    {
+        DeviceGuard g(m.device);
+        CK(cudaMemcpyAsync(m.sc.hidden_in, m.sc.h_verify, (size_t)rows * H * sizeof(bf16), cudaMemcpyHostToDevice, m.s_mtp));
+        CK(cudaStreamSynchronize(m.s_mtp));
+    }
+    m.verify_staged = false;
+    return m.sc.hidden_in;
+}
+
+const bf16* Engine::mtp_local_hidden(const bf16* src, size_t rows) {
+    if (mtp.device == 0) return src;
+    mtp_copy_to_local(mtp.sc.hidden_in, src, rows);
+    return mtp.sc.hidden_in;
+}
+
+void Engine::mtp_prepare_embedding(const int* ids, int rows) {
+    Mtp& m = mtp;
+    if (m.device == 0) { embed_rows(ids, rows); return; }
+    // The quantized embedding table is already host-resident. Gather and decode it directly on the
+    // drafter instead of H2D -> decode on device 0 -> D2H -> H2D for every draft token.
+    for (int t = 0; t < rows; ++t)
+        std::memcpy(m.sc.hemb_raw + (size_t)t * emb_row_bytes,
+                    emb_host.data() + (size_t)ids[t] * emb_row_bytes, emb_row_bytes);
+    DeviceGuard g(m.device);
+    CK(cudaMemcpyAsync(m.sc.emb_raw, m.sc.hemb_raw, (size_t)rows * emb_row_bytes, cudaMemcpyHostToDevice, m.s_mtp));
+    ncx::launch_decode_bf16(embed_t->code, m.sc.emb_raw, rows, H, embed_t->fwht, m.sc.e8p, m.sc.emb, m.s_mtp);
+    if (std::getenv("NCX_MTP_DEBUG")) {
+        CK(cudaStreamSynchronize(m.s_mtp));
+        std::fprintf(stderr, "[mtp-debug] local embed rows=%d device=%d raw=%zu B/row\n", rows, m.device, emb_row_bytes);
+    }
 }
 
 ncx::MtpProxyResult Engine::mtp_score_head(const bf16* h_row) {
     Mtp& m = mtp;
     mtp_flush_ctx();
+    if (m.device != 0 && m.remote_proxy) {
+        DeviceGuard g(m.device);
+        ncx::MtpLmHeadView remote_lm = make_lm_view(lm_head);
+        remote_lm.q = m.r_lm_q;
+        remote_lm.sc = m.r_lm_sc;
+        ncx::launch_mtp_proxy_head(h_row, lm_head.fwht, remote_lm,
+                                   m.r_dvocab, m.r_proxy_codes, m.r_proxy_scales, Mtp::PROXY_TILES,
+                                   m.r_proxy_xrot, m.r_proxy_act, m.r_proxy_tm, m.r_proxy_tz,
+                                   m.r_proxy_cval, m.r_proxy_crow, m.r_proxy_out, m.s_mtp);
+        CK(cudaMemcpyAsync(m.h_proxy_out, m.r_proxy_out, sizeof(ncx::MtpProxyResult), cudaMemcpyDeviceToHost, m.s_mtp));
+        CK(cudaStreamSynchronize(m.s_mtp));
+        return *m.h_proxy_out;
+    }
+    if (m.device != 0) {
+        mtp_copy_to_main(m.d_hidden_stage, h_row, 1);
+        h_row = m.d_hidden_stage;
+    }
     ncx::launch_mtp_proxy_head(h_row, lm_head.fwht, make_lm_view(lm_head),
                                m.d_dvocab, m.d_proxy_codes, m.d_proxy_scales, Mtp::PROXY_TILES,
                                m.d_proxy_xrot, m.d_proxy_act, m.d_proxy_tm, m.d_proxy_tz,
@@ -378,6 +625,7 @@ ncx::MtpProxyResult Engine::mtp_score_head(const bf16* h_row) {
 //   - Fused 3-way residual + norm_out + 2-bit unshrunk proxy draft head + <=64 exact S8_K rescore
 void Engine::mtp_step_graph_body(const bf16* h_in, bf16* h_out, bool reuse_row) {
     Mtp& m = mtp;
+    MtpComputeScope compute_scope(*this);
     Layer& l = m.l;
     Dsa& d = l.dsa;
     const bool dual = m.mtp_dual_stream && (st2 != nullptr);
@@ -453,10 +701,20 @@ void Engine::mtp_step_graph_body(const bf16* h_in, bf16* h_out, bool reuse_row) 
     }
 
     ncx::launch_mtp_res3_rmsnorm(m.u1, d_shared_out, d_routed_out, m.norm_out, h_out, 1, H, EPS, st);
-    ncx::launch_mtp_proxy_head(h_out, lm_head.fwht, make_lm_view(lm_head),
-                               m.d_dvocab, m.d_proxy_codes, m.d_proxy_scales, Mtp::PROXY_TILES,
-                               m.d_proxy_xrot, m.d_proxy_act, m.d_proxy_tm, m.d_proxy_tz,
-                               m.d_proxy_cval, m.d_proxy_crow, m.d_proxy_out, st);
+    if (m.device == 0) {
+        ncx::launch_mtp_proxy_head(h_out, lm_head.fwht, make_lm_view(lm_head),
+                                   m.d_dvocab, m.d_proxy_codes, m.d_proxy_scales, Mtp::PROXY_TILES,
+                                   m.d_proxy_xrot, m.d_proxy_act, m.d_proxy_tm, m.d_proxy_tz,
+                                   m.d_proxy_cval, m.d_proxy_crow, m.d_proxy_out, st);
+    } else if (m.remote_proxy) {
+        ncx::MtpLmHeadView remote_lm = make_lm_view(lm_head);
+        remote_lm.q = m.r_lm_q;
+        remote_lm.sc = m.r_lm_sc;
+        ncx::launch_mtp_proxy_head(h_out, lm_head.fwht, remote_lm,
+                                   m.r_dvocab, m.r_proxy_codes, m.r_proxy_scales, Mtp::PROXY_TILES,
+                                   m.r_proxy_xrot, m.r_proxy_act, m.r_proxy_tm, m.r_proxy_tz,
+                                   m.r_proxy_cval, m.r_proxy_crow, m.r_proxy_out, st);
+    }
 }
 
 // Execute one Fast Partial-MTP draft step (graph-captured, 0 mid-draft CPU syncs):
@@ -478,7 +736,7 @@ ncx::MtpProxyResult Engine::mtp_draft_step(const int* tok_or_null, int cell_pos,
                         : ab               ? &m.g_chain_ab
                                            : &m.g_chain_ba;
     if (!reuse_row) {
-        embed_rows(tok_or_null, 1);
+        mtp_prepare_embedding(tok_or_null, 1);
         m.mpos_lo = std::max(m.mpos_lo, cell_pos + 1 - m.W_mtp);
         m.ring_max_written = std::max(m.ring_max_written, cell_pos + 1);
     }
@@ -486,50 +744,127 @@ ncx::MtpProxyResult Engine::mtp_draft_step(const int* tok_or_null, int cell_pos,
     m.h_ring_meta->pos_lo = m.mpos_lo;
     m.h_ring_meta->n_tiles = Mtp::PROXY_TILES;
     m.h_ring_meta->pad = 0;
-    CK(cudaMemcpyAsync(m.d_ring_meta, m.h_ring_meta, sizeof(ncx::MtpRingMeta), cudaMemcpyHostToDevice, st));
+    if (m.device != 0) {
+        DeviceGuard g(m.device);
+        CK(cudaMemcpyAsync(m.d_ring_meta, m.h_ring_meta, sizeof(ncx::MtpRingMeta), cudaMemcpyHostToDevice, m.s_mtp));
+    } else {
+        CK(cudaMemcpyAsync(m.d_ring_meta, m.h_ring_meta, sizeof(ncx::MtpRingMeta), cudaMemcpyHostToDevice, st));
+    }
     if (m.mtp_graphs_on) {
-        if (!*ge) {
-            CK(cudaStreamSynchronize(st));
-            cudaGraph_t g = nullptr;
-            CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
-            mtp_step_graph_body(h_in, h_out, reuse_row);
-            CK(cudaStreamEndCapture(st, &g));
-            CK(cudaGraphInstantiate(ge, g, 0));
-            CK(cudaGraphDestroy(g));
+        if (m.device != 0) {
+            DeviceGuard g_graph(m.device);
+            if (!*ge) {
+                CK(cudaStreamSynchronize(m.s_mtp));
+                cudaGraph_t g = nullptr;
+                CK(cudaStreamBeginCapture(m.s_mtp, cudaStreamCaptureModeThreadLocal));
+                mtp_step_graph_body(h_in, h_out, reuse_row);
+                CK(cudaStreamEndCapture(m.s_mtp, &g));
+                CK(cudaGraphInstantiate(ge, g, 0));
+                CK(cudaGraphDestroy(g));
+            }
+            CK(cudaGraphLaunch(*ge, m.s_mtp));
+        } else {
+            if (!*ge) {
+                CK(cudaStreamSynchronize(st));
+                cudaGraph_t g = nullptr;
+                CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+                mtp_step_graph_body(h_in, h_out, reuse_row);
+                CK(cudaStreamEndCapture(st, &g));
+                CK(cudaGraphInstantiate(ge, g, 0));
+                CK(cudaGraphDestroy(g));
+            }
+            CK(cudaGraphLaunch(*ge, st));
         }
-        CK(cudaGraphLaunch(*ge, st));
     } else {
         mtp_step_graph_body(h_in, h_out, reuse_row);
+    }
+    if (m.device != 0) {
+        if (!m.remote_proxy) return mtp_score_head(h_out);
+        DeviceGuard g(m.device);
+        CK(cudaMemcpyAsync(m.h_proxy_out, m.r_proxy_out, sizeof(ncx::MtpProxyResult), cudaMemcpyDeviceToHost, m.s_mtp));
+        CK(cudaStreamSynchronize(m.s_mtp));
+        return *m.h_proxy_out;
     }
     CK(cudaMemcpyAsync(m.h_proxy_out, m.d_proxy_out, sizeof(ncx::MtpProxyResult), cudaMemcpyDeviceToHost, st));
     CK(cudaStreamSynchronize(st));
     return *m.h_proxy_out;
 }
 
+// Native Pass-2: all four continuation slots read the same Pass-1 output and first draft token.
+// They do not append speculative KV cells; accepted real tokens are still caught up by mtp_kv_only.
+int Engine::mtp_lora_slots(int d0, int max_slots, std::vector<int>& ch, std::vector<float>& probs) {
+    Mtp& m = mtp;
+    max_slots = std::max(0, std::min(4, max_slots));
+    if (!m.lora_enabled || max_slots == 0) return 0;
+    mtp_prepare_embedding(&d0, 1);
+    {
+        DeviceGuard g(m.device);
+        ncx::launch_mtp_lora_slots(m.out, m.h_prev, m.sc.emb, m.d_slot_pos, m.d_lora_A, m.d_lora_B,
+                                   m.d_lora_z, m.d_lora_h, H, m.lora_mode, m.lora_scale, m.s_mtp);
+        for (int s = 0; s < max_slots; ++s) {
+            bf16* hs = m.d_lora_h + (size_t)s * H;
+            nc_rmsnorm_bf16(hs, m.norm_out, hs, 1, H, EPS, m.s_mtp);
+        }
+    }
+    int made = 0;
+    for (int s = 0; s < max_slots; ++s) {
+        const ncx::MtpProxyResult pr = mtp_score_head(m.d_lora_h + (size_t)s * H);
+        if (!(pr.prob > 1e-6f)) break;
+        ch.push_back(pr.tok);
+        probs.push_back(pr.prob);
+        ++made;
+        if (pr.tok == 2) break;
+    }
+    return made;
+}
+
 // MTP block on N (token, trunk-hidden) pairs: out = m.out [N, 3072] (batched / fallback path)
 void Engine::mtp_forward(const int* tok, const bf16* hidden, int N, const bf16* slot_off, bool commit) {
     Mtp& m = mtp;
+    mtp_prepare_embedding(tok, N);  // d_emb [N, H], shipped to MTP scratch for a remote block
+    hidden = mtp_local_hidden(hidden, (size_t)N);
+    MtpComputeScope compute_scope(*this);
     Layer& l = m.l;
     Dsa& d = l.dsa;
     const int64_t NH = (int64_t)N * H;
-    embed_rows(tok, N);  // d_emb [N, H]
+    auto dbg = [&](const char* what) {
+        if (!std::getenv("NCX_MTP_DEBUG")) return;
+        cudaError_t de = cudaDeviceSynchronize();
+        std::fprintf(stderr, "[mtp-debug] forward N=%d %s: %s\n", N, what, cudaGetErrorString(de));
+        if (de != cudaSuccess) std::exit(2);
+    };
     nc_rmsnorm_bf16(d_emb, m.norm_e, m.pe, N, H, EPS, st);
     nc_rmsnorm_bf16(hidden, m.norm_h, m.ph, N, H, EPS, st);
+    dbg("norm_e/norm_h");
+    if (std::getenv("NCX_MTP_DEBUG")) {
+        int cur = -1; cudaGetDevice(&cur);
+        cudaPointerAttributes aq{}, as{}, ax{}, ay{};
+        cudaPointerGetAttributes(&aq, m.lin_e.q); cudaPointerGetAttributes(&as, m.lin_e.sc);
+        cudaPointerGetAttributes(&ax, m.pe); cudaPointerGetAttributes(&ay, m.u0_e);
+        std::fprintf(stderr, "[mtp-debug] lin_e cur=%d N=%d K=%d q=%d sc=%d x=%d y=%d st=%p\n", cur, m.lin_e.N, m.lin_e.K, aq.device, as.device, ax.device, ay.device, (void*)st);
+    }
     qlin(m.lin_e, m.pe, N, m.u0_e);
+    dbg("lin_e");
     qlin(m.lin_h, m.ph, N, m.u0);
+    dbg("lin_h");
     nc_add_bf16(m.u0, m.u0_e, m.u0, NH, st);
     if (slot_off) nc_add_bf16(m.u0, slot_off, m.u0, NH, st);
     nc_rmsnorm_bf16(m.u0, l.attn_norm, d_normed, N, H, EPS, st);
+    dbg("attn_norm");
     // Indexer-free bounded INT8 NoPE dense 16:1 MQA ring
     qlin(d.wq, d_normed, N, d_dsa_q);
+    dbg("wq");
     bf16_linear(d_normed, d.wk, d_dsa_k, N, ATT_HD, H);
     bf16_linear(d_normed, d.wv, d_dsa_v, N, ATT_HD, H);
+    dbg("wk/wv");
     ncx::launch_mtp_kv_ring_append(d_dsa_k, d_dsa_v, m.kc_i8, m.vc_i8, m.ks_f32, m.vs_f32, nullptr, m.mpos, N, m.W_mtp, st);
     const int kv_len = std::max(1, std::min(m.W_mtp, (m.mpos + N) - m.mpos_lo));
     const int n_splits = (kv_len <= 128) ? 1 : std::min(32, (kv_len + 63) / 64);
     ncx::launch_mtp_mqa_ring(d_dsa_q, m.kc_i8, m.vc_i8, m.ks_f32, m.vs_f32, nullptr, m.mpos, m.mpos_lo, N, m.W_mtp,
                              n_splits, d_split_o, d_split_ml, d_dsa_o, st);
+    dbg("kv_ring+mqa");
     qlin(d.wo, d_dsa_o, N, d_mixer);
+    dbg("wo");
     m.ring_max_written = std::max(m.ring_max_written, m.mpos + N);
     m.mpos_lo = std::max(m.mpos_lo, (m.mpos + N) - m.W_mtp);
 
@@ -539,13 +874,20 @@ void Engine::mtp_forward(const int* tok, const bf16* hidden, int N, const bf16* 
     // shortcut MoE: routed experts read x_sc (resident-masked top-k), shared expert reads x_ffn
     bf16_linear(d_shortcut, l.gate, d_router, N, NEXP, H);
     ncx::launch_mtp_router_topk(d_router, l.router_bias, m.d_res_mask, d_topk_ids, d_topk_wts, N, NEXP, m.topk, ROUTED_SCALE, m.router_mode, st);
+    dbg("gate/router");
     bf16_linear(d_shortcut, l.down, d_latent, N, LAT, H);
+    dbg("down");
     ncx::launch_routed_experts(m.d_exp, d_topk_ids, d_topk_wts, d_latent, N, m.topk, CLAMP, d_e8p, xs, d_zroute, st);
+    dbg("routed_experts");
     nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, N, LAT, EPS, st);
     bf16_linear(d_znorm, l.up, d_routed_out, N, H, LAT);
+    dbg("up");
     qlin(l.sh_w1, d_ffn_in, N, d_shared_inter);
+    dbg("shared_w1");
     qlin_act(l.sh_w2, d_shared_inter, N, d_shared_out);
+    dbg("shared_w2");
     ncx::launch_mtp_res3_rmsnorm(m.u1, d_shared_out, d_routed_out, m.norm_out, m.out, N, H, EPS, st);
+    dbg("final");
     if (commit) m.mpos += N;
 }
 
@@ -597,7 +939,7 @@ int Engine::spec_generate(const std::vector<int>& prompt, int max_new, std::vect
                 m.mpos_lo = std::max(m.mpos_lo, c_end);
             }
             if (o + T - 1 >= first_cell - 1 || o + T == Pn) {
-                CK(cudaMemcpyAsync(m.h_prev, d_final_h + (size_t)(T - 1) * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, st));
+                mtp_set_hprev(d_final_h + (size_t)(T - 1) * H);
                 have_prev = true;
             }
         }
@@ -620,7 +962,7 @@ int Engine::spec_generate(const std::vector<int>& prompt, int max_new, std::vect
         ++m.cycles;
         const double tc0 = now_s();
         // ---- Chained Fast Partial-MTP depth 1..7 via CUDA Graph + 2-bit proxy head ----
-        const int max_d = std::max(1, std::min({acfg.mtp_max_depth, 7, max_new - (int)out.size()}));
+        const int max_d = std::max(1, std::min({m.depth_limit(acfg.mtp_max_depth), 7, max_new - (int)out.size()}));
         const int p0 = m.mpos;
         ncx::MtpProxyResult pr = mtp_draft_step(&y_cur, p0, 0);
         m.mpos = p0 + 1;
@@ -642,9 +984,11 @@ int Engine::spec_generate(const std::vector<int>& prompt, int max_new, std::vect
         record_hist = true;
         forward(vt.data(), K + 1);
         record_hist = false;
+        mtp_prefetch_verify_hidden(K + 1);
         logits(0, K + 1);
         int am[8];
         argmax_rows(K + 1, am);
+        const bf16* verify_hidden = mtp_stage_verify_hidden(K + 1);
         int n_acc = 0;
         while (n_acc < K && am[n_acc] == chain[(size_t)n_acc]) ++n_acc;
         // emit accepted drafts and the bonus target token
@@ -660,13 +1004,14 @@ int Engine::spec_generate(const std::vector<int>& prompt, int max_new, std::vect
         mtp_note_tokens(&bonus, 1);
         m.accepted += (uint64_t)n_acc;
         m.emitted += (uint64_t)n_acc + 1;
+        m.note_depth(K, n_acc, acfg.mtp_max_depth);
         const double tcp = now_s(); m.t_verify += tcp - tcv;
         // commit the accepted GDP state (y_cur + n_acc drafts) in ONE single 2D-grid launch across all GDP layers
         ncx::launch_gdp_commit(m.d_gdp_commit, m.n_gdp_commit, n_acc + 1, GDP_HEADS, -1e30f, st);
         pos = pos0 + n_acc + 1;
         // MTP cache sync: pairs (chain[j], h after token j) for the accepted drafts
-        if (n_acc > 0 && !stop && (int)out.size() < max_new) mtp_forward(chain.data(), d_final_h, n_acc, nullptr, true);
-        CK(cudaMemcpyAsync(m.h_prev, d_final_h + (size_t)n_acc * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, st));
+        if (n_acc > 0 && !stop && (int)out.size() < max_new) mtp_forward(chain.data(), verify_hidden, n_acc, nullptr, true);
+        mtp_set_hprev(verify_hidden + (size_t)n_acc * H);
         y_cur = bonus;
         m.t_post += now_s() - tcp;
         if (stop) break;

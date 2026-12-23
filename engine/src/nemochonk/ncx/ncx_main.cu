@@ -327,11 +327,27 @@ struct Tier {
     std::vector<int> res;         // global expert -> slot (-1 not resident)
     std::vector<uint64_t> last;   // slot -> last use clock
     uint64_t clock = 1;
-    uint8_t* h_pin = nullptr;     // pinned copy of the hottest slabs
+    uint8_t* h_pin = nullptr;     // pinned copy of the hottest slabs (single-block path / first chunk)
     uint8_t* d_pin_dev = nullptr; // device-mapped pointer to h_pin (zero-sync Tier-1 direct PCIe reads when direct_pin is active)
     bool direct_pin = false;      // true when 100% of experts reside in VRAM hot slots + device-mapped pinned RAM (unlocks hipGraph!)
-    std::vector<int64_t> pin_off; // global expert -> offset in h_pin (-1 not pinned)
+    std::vector<int64_t> pin_off; // global expert -> offset, or chunk[47..48] | chunk offset (-1 not pinned)
     uint64_t pin_bytes = 0;
+    std::vector<uint8_t*> h_pin_chunks, d_pin_chunks;  // optional Windows chunked pinned tier (NCX_PIN_CHUNK_MIB)
+    static constexpr uint64_t PIN_OFF_MASK = (1ull << 48) - 1;
+    static int64_t pin_code(size_t chunk, uint64_t off) { return (int64_t)((uint64_t(chunk) << 48) | off); }
+    uint8_t* pin_host(size_t g) const {
+        const int64_t code = pin_off[g];
+        if (code < 0) return nullptr;
+        if (h_pin_chunks.empty()) return h_pin + code;
+        return h_pin_chunks[(size_t)((uint64_t)code >> 48)] + ((uint64_t)code & PIN_OFF_MASK);
+    }
+    uint8_t* pin_dev(size_t g) const {
+        const int64_t code = pin_off[g];
+        if (code < 0) return nullptr;
+        if (d_pin_chunks.empty()) return d_pin_dev ? d_pin_dev + code : nullptr;
+        uint8_t* base = d_pin_chunks[(size_t)((uint64_t)code >> 48)];
+        return base ? base + ((uint64_t)code & PIN_OFF_MASK) : nullptr;
+    }
     std::vector<uint8_t> h_pageable;   // stable ordinary-pageable slabs; never resized after setup or while CPU jobs can refer to them
     std::vector<int64_t> pageable_off; // global expert -> offset in h_pageable (-1 not pageable; empty when the tier is off or setup failed)
     uint64_t pageable_bytes = 0;
@@ -425,6 +441,26 @@ static bool want_elastic_kv_budget(double budget_gib, int ctx) {
 #endif
 }
 
+// RAII device switch: --mtp-device loads the DMTP5 block on a second card, but the trunk
+// engine and every other engine resource must stay on device 0. Save/restore around MTP-only blocks.
+struct DeviceGuard {
+    int prev = 0;
+    explicit DeviceGuard(int dev) { cudaGetDevice(&prev); if (dev != prev) cudaSetDevice(dev); }
+    ~DeviceGuard() { cudaSetDevice(prev); }
+};
+
+// Device-local allocation for the DMTP5 block's own scratch. The engine dalloc() runs on device 0 /
+// its arena, so a block on a second card needs a plain cudaMalloc path of its own.
+template <typename T> static T* mc_alloc(size_t n) {
+    T* p = nullptr;
+    cudaError_t e = cudaMalloc(&p, n * sizeof(T));
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "mtp cudaMalloc %.2f MiB failed: %s\n", n * sizeof(T) / 1048576.0, cudaGetErrorString(e));
+        std::exit(2);
+    }
+    return p;
+}
+
 struct Engine;
 static Engine* g_prof_engine = nullptr;
 struct Engine {
@@ -435,6 +471,21 @@ struct Engine {
         if (st2) (void)cudaStreamSynchronize(st2);
         if (st3) (void)cudaStreamSynchronize(st3);
         if (st) (void)cudaStreamSynchronize(st);
+        if (mtp.s_verify) { (void)cudaStreamSynchronize(mtp.s_verify); cudaStreamDestroy(mtp.s_verify); }
+        if (mtp.ev_verify) cudaEventDestroy(mtp.ev_verify);
+        if (mtp.device != 0) {
+            DeviceGuard g(mtp.device);
+            if (mtp.s_mtp) (void)cudaStreamSynchronize(mtp.s_mtp);
+            if (mtp.s_mtp2) (void)cudaStreamSynchronize(mtp.s_mtp2);
+            if (mtp.cb_mtp) cublasDestroy(mtp.cb_mtp);
+            if (mtp.ev_mtp_fork) cudaEventDestroy(mtp.ev_mtp_fork);
+            if (mtp.ev_mtp_join) cudaEventDestroy(mtp.ev_mtp_join);
+            if (mtp.s_mtp2) cudaStreamDestroy(mtp.s_mtp2);
+            if (mtp.s_mtp) cudaStreamDestroy(mtp.s_mtp);
+            mtp.sc.release();
+        } else {
+            mtp.sc.release();
+        }
         if (arch_ready) (void)cudaDeviceSynchronize();
     }
     ncx::Pack pack;
@@ -734,7 +785,10 @@ struct Engine {
             if (e != cudaSuccess) std::fprintf(stderr, "[ncx] runtime error before mark '%s' (pos %d): %s\n", tag, pos, cudaGetErrorString(e));
         }
         if (!prof) return;
-        if (pev.size() <= pn) { cudaEvent_t e; CK(cudaEventCreate(&e)); pev.push_back(e); ptag.emplace_back(); }
+        int prof_dev = -1;
+        cudaGetDevice(&prof_dev);
+        if (prof_dev != 0) return;  // remote MTP uses the same Engine; profiler events belong to the main-card stream
+        if (pev.size() <= pn) { cudaEvent_t e; DeviceGuard g(0); CK(cudaEventCreate(&e)); pev.push_back(e); ptag.emplace_back(); }
         CK(cudaEventRecord(pev[pn], st));
         ptag[pn] = tag;
         ++pn;
@@ -1361,6 +1415,78 @@ struct Engine {
     std::function<void(const char*, const void*, size_t)> sub_cb;  // debug (ncx ident): named intermediates of a layer, device pointer + bytes for all rows
     struct Mtp {
         bool loaded = false;
+        int device = 0;                 // --mtp-device: the CUDA device the DMTP5 block runs on (0 = the trunk's device)
+        cudaStream_t s_mtp = nullptr;   // MTP-owned stream on `device` (== st when device == 0)
+        cudaStream_t s_mtp2 = nullptr;  // device-local ShortcutMoE overlap stream
+        cudaEvent_t ev_mtp_fork = nullptr, ev_mtp_join = nullptr;
+        cublasHandle_t cb_mtp = nullptr; // MTP-owned cuBLAS on `device` (== cb when device == 0)
+        cudaStream_t s_verify = nullptr; // device-0 copy stream: final hidden D2H overlaps logits + argmax
+        cudaEvent_t ev_verify = nullptr;
+        bool verify_overlap = true, verify_staged = false;
+        // Device-local scratch owned by the DMTP5 block (mirrors the engine row scratch but on `device`).
+        // The 2-bit proxy head stays on device 0: it reads the target lm_head and only its final hidden
+        // is shipped across (H bf16 per token).
+        struct Scratch {
+            bf16 *emb = nullptr, *normed = nullptr, *shortcut = nullptr, *mixer = nullptr, *ffn_in = nullptr, *hidden_in = nullptr;
+            bf16 *shared_inter = nullptr, *shared_out = nullptr, *routed_out = nullptr;
+            bf16 *dsa_q = nullptr, *dsa_k = nullptr, *dsa_v = nullptr, *dsa_o = nullptr;
+            float *split_o = nullptr, *split_ml = nullptr;
+            float *router = nullptr; int32_t *topk_ids = nullptr; float *topk_wts = nullptr;
+            bf16 *latent = nullptr, *zroute = nullptr, *znorm = nullptr;
+            float *zp = nullptr, *zh = nullptr, *h = nullptr, *a = nullptr, *y = nullptr;
+            int8_t *aq = nullptr; float *as = nullptr;
+            bf16 *ones768 = nullptr; float *xh = nullptr;
+            bf16 *wscratch = nullptr;
+            uint8_t *e8p = nullptr, *emb_raw = nullptr, *hemb_raw = nullptr;
+            bf16* h_hidden = nullptr;  // pinned cross-device staging (correctness-first; no P2P dependency)
+            bf16* h_verify = nullptr;  // dedicated verify-window prefetch; never aliased with embedding staging
+            size_t wscratch_elems = 0;
+            int dev = 0;
+            bool ok = false;
+            void alloc(int device, size_t T, size_t emb_rb, size_t w_elems) {
+                dev = device;
+                DeviceGuard g(dev);
+                const size_t split_slots = std::max<size_t>(T, 256);
+                emb_raw = mc_alloc<uint8_t>(T * emb_rb);
+                CK(cudaMallocHost(&hemb_raw, T * emb_rb));
+                emb = mc_alloc<bf16>(T * H); normed = mc_alloc<bf16>(T * H); shortcut = mc_alloc<bf16>(T * H);
+                mixer = mc_alloc<bf16>(T * H); ffn_in = mc_alloc<bf16>(T * H); hidden_in = mc_alloc<bf16>(T * H);
+                shared_inter = mc_alloc<bf16>(T * IDIM); shared_out = mc_alloc<bf16>(T * H); routed_out = mc_alloc<bf16>(T * H);
+                dsa_q = mc_alloc<bf16>(T * ATT_HEADS * ATT_HD); dsa_k = mc_alloc<bf16>(T * ATT_HD);
+                dsa_v = mc_alloc<bf16>(T * ATT_HD); dsa_o = mc_alloc<bf16>(T * ATT_HEADS * ATT_HD);
+                split_o = mc_alloc<float>(split_slots * ATT_HEADS * ATT_HD); split_ml = mc_alloc<float>(split_slots * ATT_HEADS * 2);
+                router = mc_alloc<float>(T * NEXP); topk_ids = mc_alloc<int32_t>(T * TOPK); topk_wts = mc_alloc<float>(T * TOPK);
+                latent = mc_alloc<bf16>(T * LAT); zroute = mc_alloc<bf16>(T * LAT); znorm = mc_alloc<bf16>(T * LAT);
+                zp = mc_alloc<float>(T * LAT); zh = mc_alloc<float>(T * LAT);
+                h = mc_alloc<float>(T * TOPK * IDIM); a = mc_alloc<float>(T * TOPK * IDIM); y = mc_alloc<float>(T * TOPK * LAT);
+                aq = mc_alloc<int8_t>(T * TOPK * 4096); as = mc_alloc<float>(T * TOPK * 32);
+                ones768 = mc_alloc<bf16>(768);
+                xh = mc_alloc<float>(8 * 12288);
+                wscratch_elems = std::max<size_t>(w_elems, 1);
+                wscratch = mc_alloc<bf16>(wscratch_elems);
+                e8p = mc_alloc<uint8_t>(2048);
+                CK(cudaMallocHost(&h_hidden, T * H * sizeof(bf16)));
+                CK(cudaMallocHost(&h_verify, T * H * sizeof(bf16)));
+                ok = true;
+            }
+            void fill_constants(const uint8_t* e8p_host) {
+                std::vector<uint16_t> one(768, f2bf(1.0f));
+                CK(cudaMemcpy(ones768, one.data(), 768 * sizeof(uint16_t), cudaMemcpyHostToDevice));
+                CK(cudaMemcpy(e8p, e8p_host, 2048, cudaMemcpyHostToDevice));
+            }
+            void release() {
+                if (!ok) return;
+                DeviceGuard g(dev);
+                auto F = [](void* p) { if (p) cudaFree(p); };
+                F(emb); F(normed); F(shortcut); F(mixer); F(ffn_in); F(hidden_in); F(shared_inter); F(shared_out); F(routed_out);
+                F(dsa_q); F(dsa_k); F(dsa_v); F(dsa_o); F(split_o); F(split_ml); F(router); F(topk_ids); F(topk_wts);
+                F(latent); F(zroute); F(znorm); F(zp); F(zh); F(h); F(a); F(y); F(aq); F(as); F(ones768); F(xh); F(wscratch); F(e8p); F(emb_raw);
+                if (hemb_raw) cudaFreeHost(hemb_raw);
+                if (h_hidden) cudaFreeHost(h_hidden);
+                if (h_verify) cudaFreeHost(h_verify);
+                ok = false;
+            }
+        } sc;
         ncx::Pack pack;
         Layer l;  // the MTP block: dsa (no indexer), attn_norm, sc_norm, ffn_norm, gate, router_bias, down, up, shared experts
         bf16 *norm_e = nullptr, *norm_h = nullptr, *norm_out = nullptr;
@@ -1392,6 +1518,25 @@ struct Engine {
         int32_t *d_proxy_crow = nullptr, *d_ctx_rows = nullptr, *d_ctx_toks = nullptr;
         int32_t *h_ctx_rows = nullptr, *h_ctx_toks = nullptr;
         ncx::MtpProxyResult *d_proxy_out = nullptr, *h_proxy_out = nullptr;
+        // Optional device-local proxy + exact S8_K rescore on a remote drafter. This removes the
+        // per-draft hidden round trip through device 0 and keeps the whole draft chain independent
+        // of the trunk stream. The target weights are immutable, so an exact copy is sufficient.
+        bool remote_proxy = false;
+        int32_t* r_dvocab = nullptr;
+        uint4* r_proxy_codes = nullptr;
+        __half2* r_proxy_scales = nullptr;
+        int8_t* r_lm_q = nullptr;
+        float* r_lm_sc = nullptr;
+        float *r_proxy_xrot = nullptr, *r_proxy_tm = nullptr, *r_proxy_tz = nullptr, *r_proxy_cval = nullptr;
+        ncx::MtpActBlk32* r_proxy_act = nullptr;
+        int32_t* r_proxy_crow = nullptr;
+        ncx::MtpProxyResult* r_proxy_out = nullptr;
+        // Native DMTP-5 parallel continuation adapters (experimental, NCX_MTP_LORA).
+        bool lora_enabled = false;
+        int lora_mode = 0;
+        float lora_scale = 1.0f;
+        bf16 *d_lora_A = nullptr, *d_lora_B = nullptr, *d_slot_pos = nullptr, *d_lora_h = nullptr;
+        float* d_lora_z = nullptr;
         std::vector<uint8_t> in_sub;          // [VOCAB]: 0 = absent, 1 = base 16K, 2 = dynamic context arena
         std::vector<int32_t> ctx_ids;         // [PROXY_CTX] active token IDs in dynamic context slots
         int ctx_prompt_used = 0, ctx_reply_cursor = 0;
@@ -1403,9 +1548,27 @@ struct Engine {
         bool anchor_ready = false;            // true when u0_anchor + x_attn_anchor hold precomputed anchor row a
         bf16 *pe = nullptr, *ph = nullptr, *u0_e = nullptr, *u0 = nullptr, *u1 = nullptr, *out = nullptr;
         bf16 *h_prev = nullptr, *out_b = nullptr, *u0_anchor = nullptr, *x_attn_anchor = nullptr;
+        bf16 *d_hidden_stage = nullptr;  // device-0 staging: MTP block's final hidden row, shipped to the 2-bit proxy head
         cudaGraphExec_t g_step0 = nullptr, g_reuse = nullptr, g_chain_ab = nullptr, g_chain_ba = nullptr;
         bool mtp_graphs_on = true;
         bool mtp_dual_stream = true;
+        // Remote verification is much more sensitive to wasted rows than draft cost. With no explicit
+        // NCX_MTP_DEPTH, start at one draft and adapt only from measured accepted/drafted ratios.
+        int depth_cap = 1;
+        bool depth_adaptive = false;
+        uint64_t depth_cycles = 0, depth_drafted = 0, depth_accepted = 0;
+        int depth_limit(int configured) const {
+            return std::max(1, std::min(configured, depth_adaptive ? depth_cap : configured));
+        }
+        void note_depth(int drafted_n, int accepted_n, int configured) {
+            if (!depth_adaptive || drafted_n <= 0) return;
+            ++depth_cycles; depth_drafted += (uint64_t)drafted_n; depth_accepted += (uint64_t)accepted_n;
+            if (depth_cycles < 8) return;
+            const double rate = (double)depth_accepted / (double)std::max<uint64_t>(1, depth_drafted);
+            if (rate < 0.40 && depth_cap > 1) --depth_cap;
+            else if (rate > 0.65 && depth_cap < configured) ++depth_cap;
+            depth_cycles = 0; depth_drafted = depth_accepted = 0;
+        }
         float dcut = 0.35f;
         uint64_t cycles = 0, drafted = 0, accepted = 0, emitted = 0;
         double t_draft = 0, t_verify = 0, t_post = 0;
@@ -1416,13 +1579,91 @@ struct Engine {
         int n_gdp_commit = 0;
         void reset_ring(int p0 = 0) { mpos = p0; mpos_lo = p0; ring_max_written = p0; anchor_ready = false; }
     } mtp;
+
+    // Temporarily route the Engine's device-bound helpers (embed/qlin/bf16_linear) to the MTP block's
+    // own card and scratch. This preserves the native GEMV/kernel path without changing trunk GEMMs.
+    // Only active for a remote MTP device; destruction restores every trunk resource exactly.
+    struct MtpComputeScope {
+        Engine& e;
+        DeviceGuard guard;
+        bool active = false;
+        struct Resources {
+            cudaStream_t st = nullptr, st2 = nullptr;
+            cudaEvent_t ev_fork = nullptr, ev_join = nullptr;
+            cublasHandle_t cb = nullptr;
+            uint8_t *h_emb_raw = nullptr, *d_emb_raw = nullptr, *d_e8p = nullptr, *d_stage = nullptr;
+            bf16 *d_emb = nullptr, *d_normed = nullptr, *d_shortcut = nullptr, *d_mixer = nullptr, *d_ffn_in = nullptr;
+            bf16 *d_shared_inter = nullptr, *d_shared_out = nullptr, *d_routed_out = nullptr;
+            bf16 *d_dsa_q = nullptr, *d_dsa_k = nullptr, *d_dsa_v = nullptr, *d_dsa_o = nullptr;
+            float *d_split_o = nullptr, *d_split_ml = nullptr, *d_router = nullptr, *d_topk_wts = nullptr;
+            int32_t* d_topk_ids = nullptr;
+            bf16 *d_latent = nullptr, *d_zroute = nullptr, *d_znorm = nullptr, *d_wscratch = nullptr;
+            bf16 *ones768 = nullptr; float *d_xh = nullptr;
+            ncx::ExpertScratch xs{};
+            size_t wscratch_elems = 0, stage_cap = 0;
+            bool use_pp = false, pp_tile = false, use_pp_dp4a = false, f16tc = false;
+#if !defined(STRATA_USE_HIP)
+            cudaStream_t bf16_f32_stream = nullptr;
+#endif
+        } r;
+
+        void exchange() {
+            std::swap(e.st, r.st); std::swap(e.st2, r.st2); std::swap(e.cb, r.cb);
+            std::swap(e.ev_fork, r.ev_fork); std::swap(e.ev_join, r.ev_join);
+            std::swap(e.h_emb_raw, r.h_emb_raw); std::swap(e.d_emb_raw, r.d_emb_raw); std::swap(e.d_e8p, r.d_e8p);
+            std::swap(e.d_stage, r.d_stage); std::swap(e.stage_cap, r.stage_cap);
+            std::swap(e.d_emb, r.d_emb); std::swap(e.d_normed, r.d_normed); std::swap(e.d_shortcut, r.d_shortcut);
+            std::swap(e.d_mixer, r.d_mixer); std::swap(e.d_ffn_in, r.d_ffn_in);
+            std::swap(e.d_shared_inter, r.d_shared_inter); std::swap(e.d_shared_out, r.d_shared_out); std::swap(e.d_routed_out, r.d_routed_out);
+            std::swap(e.d_dsa_q, r.d_dsa_q); std::swap(e.d_dsa_k, r.d_dsa_k); std::swap(e.d_dsa_v, r.d_dsa_v); std::swap(e.d_dsa_o, r.d_dsa_o);
+            std::swap(e.d_split_o, r.d_split_o); std::swap(e.d_split_ml, r.d_split_ml);
+            std::swap(e.d_router, r.d_router); std::swap(e.d_topk_ids, r.d_topk_ids); std::swap(e.d_topk_wts, r.d_topk_wts);
+            std::swap(e.d_latent, r.d_latent); std::swap(e.d_zroute, r.d_zroute); std::swap(e.d_znorm, r.d_znorm);
+            std::swap(e.ones768, r.ones768); std::swap(e.d_xh, r.d_xh); std::swap(e.d_wscratch, r.d_wscratch);
+            std::swap(e.xs, r.xs); std::swap(e.wscratch_elems, r.wscratch_elems);
+            std::swap(e.use_pp, r.use_pp); std::swap(e.pp_tile, r.pp_tile); std::swap(e.use_pp_dp4a, r.use_pp_dp4a); std::swap(e.f16tc, r.f16tc);
+#if !defined(STRATA_USE_HIP)
+            std::swap(e.bf16_f32_stream, r.bf16_f32_stream);
+#endif
+        }
+
+        explicit MtpComputeScope(Engine& eng) : e(eng), guard(eng.mtp.device), active(eng.mtp.device != 0) {
+            if (!active) return;
+            auto& s = e.mtp.sc;
+            r.st = e.mtp.s_mtp; r.st2 = e.mtp.s_mtp2; r.cb = e.mtp.cb_mtp;
+            r.ev_fork = e.mtp.ev_mtp_fork; r.ev_join = e.mtp.ev_mtp_join;
+            r.h_emb_raw = s.hemb_raw; r.d_emb_raw = s.emb_raw; r.d_e8p = s.e8p;
+            r.d_emb = s.emb; r.d_normed = s.normed; r.d_shortcut = s.shortcut; r.d_mixer = s.mixer; r.d_ffn_in = s.ffn_in;
+            r.d_shared_inter = s.shared_inter; r.d_shared_out = s.shared_out; r.d_routed_out = s.routed_out;
+            r.d_dsa_q = s.dsa_q; r.d_dsa_k = s.dsa_k; r.d_dsa_v = s.dsa_v; r.d_dsa_o = s.dsa_o;
+            r.d_split_o = s.split_o; r.d_split_ml = s.split_ml; r.d_router = s.router; r.d_topk_ids = s.topk_ids; r.d_topk_wts = s.topk_wts;
+            r.d_latent = s.latent; r.d_zroute = s.zroute; r.d_znorm = s.znorm;
+            r.ones768 = s.ones768; r.d_xh = s.xh; r.d_wscratch = s.wscratch; r.wscratch_elems = s.wscratch_elems;
+            r.xs.zp = s.zp; r.xs.zh = s.zh; r.xs.h = s.h; r.xs.a = s.a; r.xs.y = s.y; r.xs.aq = s.aq; r.xs.as = s.as;
+            // PP GEMM owns a process-global device-0 workspace. Remote MTP chunks are capped at 8 rows;
+            // disable its prefill paths here as a guard against ever touching that workspace.
+            r.use_pp = false; r.pp_tile = false; r.use_pp_dp4a = false; r.f16tc = false;
+            exchange();
+            ncx::dm_init_slots(e.mtp.s_mtp2);  // native sm86 GEMV scratch for both MTP streams
+        }
+        ~MtpComputeScope() { if (active) exchange(); }
+    };
+
     bool load_dmtp(const std::string& path);
     void mtp_begin_request(const int* prompt, int n);
     void mtp_note_tokens(const int* toks, int n);
     void mtp_flush_ctx();
     ncx::MtpProxyResult mtp_score_head(const bf16* h_row);
+    void mtp_copy_to_local(bf16* dst, const bf16* src, size_t rows);
+    void mtp_copy_to_main(bf16* dst, const bf16* src, size_t rows);
+    const bf16* mtp_local_hidden(const bf16* src, size_t rows);
+    void mtp_prefetch_verify_hidden(int rows);
+    const bf16* mtp_stage_verify_hidden(int rows);
+    void mtp_set_hprev(const bf16* src) { mtp_copy_to_local(mtp.h_prev, src, 1); }
+    void mtp_prepare_embedding(const int* ids, int rows);
     void mtp_step_graph_body(const bf16* h_in, bf16* h_out, bool reuse_row);
     ncx::MtpProxyResult mtp_draft_step(const int* tok_or_null, int cell_pos, int step_kind);
+    int mtp_lora_slots(int d0, int max_slots, std::vector<int>& ch, std::vector<float>& probs);
     void mtp_forward(const int* tok, const bf16* hidden, int N, const bf16* slot_off, bool commit);
     void argmax_rows(int n, int* out);
     int spec_generate(const std::vector<int>& prompt, int max_new, std::vector<int>& out, bool use_spec);
@@ -2316,7 +2557,102 @@ void Engine::setup_experts() {
 #endif
         }
         uint64_t budget = (uint64_t)(ram_budget_gib * 1073741824.0);
-        if (budget > 0) {
+        const size_t pin_chunk_bytes = std::getenv("NCX_PIN_CHUNK_MIB") ? (size_t)std::max(1, std::atoi(std::getenv("NCX_PIN_CHUNK_MIB"))) << 20 : 0;
+        if (budget > 0 && pin_chunk_bytes > 0) {
+            // Windows/WDDM can reject one multi-GiB pin while accepting the same total in smaller
+            // allocations.  Keep every expert inside one chunk and encode chunk + local offset in
+            // pin_off.  This is opt-in until the pooled/decode paths have been measured on each arch.
+            std::vector<int> pinned;
+            std::vector<int64_t> offsets(total_experts, -1);
+            std::vector<uint64_t> chunk_used(1, 0);
+            size_t ci = 0;
+            uint64_t logical_bytes = 0;
+            for (int g : ram_order) {
+                const uint64_t bytes = pack.experts[(size_t)g].bytes;
+                if (logical_bytes + bytes > budget) break;
+                if (chunk_used[ci] && chunk_used[ci] + bytes > pin_chunk_bytes) {
+                    chunk_used.push_back(0);
+                    ++ci;
+                }
+                offsets[(size_t)g] = Tier::pin_code(ci, chunk_used[ci]);
+                chunk_used[ci] += bytes;
+                logical_bytes += bytes;
+                pinned.push_back(g);
+            }
+            std::vector<uint8_t*> chunks, dev_chunks;
+            bool all_mapped = true;
+            for (size_t c = 0; c < chunk_used.size(); ++c) {
+                uint8_t* pin = nullptr;
+                bool mapped = true;
+                cudaError_t rc = cudaHostAlloc((void**)&pin, (size_t)chunk_used[c], cudaHostAllocMapped);
+                if (rc != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    pin = nullptr;
+                    mapped = false;
+                    rc = cudaMallocHost(&pin, (size_t)chunk_used[c]);
+                }
+                if (rc != cudaSuccess || !pin) {
+                    if (pin) cudaFreeHost(pin);
+                    (void)cudaGetLastError();
+                    std::fprintf(stderr, "[ncx] chunked pinned RAM: stopping after %.2f GiB (%s)\n",
+                                 (double)(c ? std::accumulate(chunk_used.begin(), chunk_used.begin() + c, 0ull) : 0ull) / 1073741824.0,
+                                 cudaGetErrorString(rc));
+                    break;
+                }
+                void* dptr = nullptr;
+                if (mapped && cudaHostGetDevicePointer(&dptr, pin, 0) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    dptr = nullptr;
+                }
+                if (!mapped || !dptr) all_mapped = false;
+                chunks.push_back(pin);
+                dev_chunks.push_back(reinterpret_cast<uint8_t*>(dptr));
+            }
+            if (chunks.size() < chunk_used.size()) {
+                for (size_t g = 0; g < offsets.size(); ++g) {
+                    if (offsets[g] >= 0 && (size_t)((uint64_t)offsets[g] >> 48) >= chunks.size()) offsets[g] = -1;
+                }
+                pinned.erase(std::remove_if(pinned.begin(), pinned.end(), [&](int g) { return offsets[(size_t)g] < 0; }), pinned.end());
+                chunk_used.resize(chunks.size());
+            }
+            if (chunks.empty()) {
+                std::fprintf(stderr, "[ncx] chunked pinned RAM: unavailable; experts remain on pageable/PACK\n");
+            } else {
+                std::atomic<bool> read_ok{true};
+                const int nth = 16;
+                std::vector<std::thread> th;
+                th.reserve(nth);
+                for (int t = 0; t < nth; ++t)
+                    th.emplace_back([&, t]() {
+                        for (size_t i = (size_t)t; i < pinned.size(); i += nth) {
+                            if (!read_ok.load(std::memory_order_relaxed)) break;
+                            const int g = pinned[i];
+                            const ncx::Expert& x = pack.experts[(size_t)g];
+                            const int64_t code = offsets[(size_t)g];
+                            const size_t c = (size_t)((uint64_t)code >> 48);
+                            uint8_t* dst = chunks[c] + ((uint64_t)code & Tier::PIN_OFF_MASK);
+                            if (!pack.pread_all(dst, x.off, x.bytes)) {
+                                read_ok.store(false, std::memory_order_relaxed);
+                                break;
+                            }
+                        }
+                    });
+                for (auto& x : th) x.join();
+                if (!read_ok.load()) {
+                    for (uint8_t* pin : chunks) cudaFreeHost(pin);
+                    std::fprintf(stderr, "[ncx] chunked pinned RAM: pack read failed; its experts remain on PACK/pageable\n");
+                } else {
+                    tier.h_pin = chunks[0];
+                    tier.d_pin_dev = all_mapped ? dev_chunks[0] : nullptr;
+                    tier.h_pin_chunks = std::move(chunks);
+                    tier.d_pin_chunks = std::move(dev_chunks);
+                    tier.pin_off.swap(offsets);
+                    tier.pin_bytes = std::accumulate(chunk_used.begin(), chunk_used.end(), 0ull);
+                    std::fprintf(stderr, "[ncx] chunked pinned RAM: %zu chunks, %.2f GiB, %zu experts%s\n",
+                                 tier.h_pin_chunks.size(), tier.pin_bytes / 1073741824.0, pinned.size(), all_mapped ? ", mapped" : "");
+                }
+            }
+        } else if (budget > 0) {
             // Back off cleanly if cudaHostAlloc / cudaMallocHost fails at the initial budget (e.g. OS pin ceiling / RLIMIT_MEMLOCK).
             uint8_t* pin = nullptr;
             bool pin_mapped = false;
@@ -2484,7 +2820,7 @@ void Engine::setup_experts() {
                     for (int k = 0; k < NJ; ++k) {
                         const int g = pick[(size_t)((rep * NJ + k) % (int)pick.size())];
                         ncx::NcxCpuExpertJob j;
-                        j.slab = tier.h_pin + tier.pin_off[(size_t)g];
+                        j.slab = tier.pin_host((size_t)g);
                         j.w2off = h_tab_meta[(size_t)g].w2off;
                         j.c1 = h_tab_meta[(size_t)g].c1;
                         j.c2 = h_tab_meta[(size_t)g].c2;
@@ -2573,7 +2909,7 @@ void Engine::setup_experts() {
                 dp_tab[g].base = tier.d_pool + tier.slot_off[(size_t)r];
                 ++n_vram;
             } else if (tier.pin_off[g] >= 0) {
-                dp_tab[g].base = tier.d_pin_dev + tier.pin_off[g];
+                dp_tab[g].base = tier.pin_dev((size_t)g);
                 ++n_pin;
             } else {
                 ++n_miss;
@@ -3008,7 +3344,7 @@ void Engine::fetch_experts_batch(const int* gs, const int* slots, int count, cud
         const ncx::Expert& x = pack.experts[(size_t)g];
         if (tier.pin_off[(size_t)g] >= 0) {
             dsts.push_back(tier.d_pool + tier.slot_off[(size_t)slot]);
-            srcs.push_back(tier.h_pin + tier.pin_off[(size_t)g]);
+            srcs.push_back(tier.pin_host((size_t)g));
             sizes.push_back(x.bytes);
             tier.fetch_bytes += x.bytes;
         } else {
@@ -3193,7 +3529,7 @@ void Engine::fetch_expert(int g, int slot, cudaStream_t cs) {
     const TierHome home = source_home(g);
     if (home == HOME_PINNED) {
         // Pinned homes keep the original direct asynchronous H2D path.
-        const uint8_t* src = tier.h_pin + tier.pin_off[(size_t)g];
+        const uint8_t* src = tier.pin_host((size_t)g);
         CK(cudaMemcpyAsync(tier.d_pool + tier.slot_off[(size_t)slot], src, x.bytes, cudaMemcpyHostToDevice, cs));
         tier.fetch_bytes += x.bytes;
         return;
@@ -3589,7 +3925,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             const int g = base_g + e;
             const ncx::Expert& x = pack.experts[(size_t)g];
             const TierHome home = source_home(g);
-            const uint8_t* slab = home == HOME_PINNED ? tier.h_pin + tier.pin_off[(size_t)g]
+            const uint8_t* slab = home == HOME_PINNED ? tier.pin_host((size_t)g)
                                   : home == HOME_PAGEABLE ? tier.h_pageable.data() + tier.pageable_off[(size_t)g]
                                                           : pack.map + x.off;
             if (home == HOME_PACK) {
@@ -4602,6 +4938,7 @@ int main(int argc, char** argv) {
     int gen = 0, max_prompts = 1 << 30, ctx = 8192, tmax = -1, first = 0;
     double vram_cap = 0, ram_gib_arg = -1, plan_total = 0, vram_cap1 = 0, peer_share0_arg = -1;
     int peer_dev_arg = -1;
+    int mtp_device_arg = 0;
     bool peer_staged_arg = false;
 #if !defined(STRATA_USE_HIP)
     const char* pool_env = std::getenv("NCX_PEER_POOL");
@@ -4645,6 +4982,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-pred") no_pred_arg = true;
         else if (a == "--peer-device") peer_dev_arg = std::atoi(nx().c_str());
         else if (a == "--peer-auto") peer_dev_arg = -2;
+        else if (a == "--mtp-device") mtp_device_arg = std::atoi(nx().c_str());
 #if !defined(STRATA_USE_HIP)
         else if (a == "--peer-pool") peer_pool_arg = true;
 #endif
@@ -4675,12 +5013,19 @@ int main(int argc, char** argv) {
         if (!dmtp_path.empty()) {
             const double p_bud = vram_cap > 0 ? std::min(plan_total > 0 ? plan_total : 94.97, vram_cap) : (plan_total > 0 ? plan_total : 94.97);
             const int hot_req = default_mtp_hot_experts(p_bud);
-            pe.mtp_gib_plan = (hot_req > 0 && hot_req < NEXP) ? 0.36 : 1.07;  // excludes GDP rollback history (counted in want_hist)
+            pe.mtp_gib_plan = mtp_device_arg != 0 ? 0.05 : ((hot_req > 0 && hot_req < NEXP) ? 0.36 : 1.07);  // remote MTP leaves only its proxy head on device 0
         }
         Engine::Plan p = pe.plan(plan_total > 0 ? plan_total : 94.97, vram_cap);
         std::printf("{\"context_gib\":%.3f,\"trunk_gib\":%.3f,\"state_gib\":%.3f,\"kv_max_gib\":%.3f,\"kv_elastic\":%s,\"scratch_gib\":%.3f,\"experts_gib\":%.3f,\"expert_mode\":\"%s\",\"pool_slots\":%d,\"planned_start_vram_gib\":%.3f,\"budget_gib\":%.2f}\n",
                     p.ctx_gib, p.trunk, p.state, p.kv_max, p.elastic_kv ? "true" : "false", p.scratch, p.experts, p.full ? "full" : "pool", p.nslots, p.total, p.budget);
         return 0;
+    }
+    if (mtp_device_arg < 0) { std::fprintf(stderr, "--mtp-device must be >= 0\n"); return 2; }
+    int n_cuda_devices = 0;
+    CK(cudaGetDeviceCount(&n_cuda_devices));
+    if (mtp_device_arg >= n_cuda_devices) {
+        std::fprintf(stderr, "--mtp-device %d is unavailable (CUDA devices: %d)\n", mtp_device_arg, n_cuda_devices);
+        return 2;
     }
     Engine e;
     e.taps_dir = taps;
@@ -4699,6 +5044,7 @@ int main(int argc, char** argv) {
     e.vram_cap_gib = vram_cap;
     e.peer_dev = (cmd == "plan" ? -1 : peer_dev_arg);
     e.peer_staged = peer_staged_arg;
+    e.mtp.device = mtp_device_arg;
 #if !defined(STRATA_USE_HIP)
     e.peer_pool = e.peer_dev >= 0 && peer_pool_arg;
 #endif
@@ -4747,7 +5093,7 @@ int main(int argc, char** argv) {
         const int hot_req = default_mtp_hot_experts(m_bud);
         // Adaptive MTP: all-512 (~1.07 GiB) on >=22 GiB cards; Hot-64 (~0.36 GiB) on <=16 GiB cards.
         // GDP verify-window history (~9 MiB ver_fused) is reserved separately via want_hist / history_reserve.
-        e.mtp_gib_plan = (hot_req > 0 && hot_req < NEXP) ? 0.36 : 1.07;
+        e.mtp_gib_plan = mtp_device_arg != 0 ? 0.05 : ((hot_req > 0 && hot_req < NEXP) ? 0.36 : 1.07);
     }
     if (cmd == "longctx") {
         // Reserve decode headroom when a requested checkpoint size equals --ctx (e.g. --ids 524288,1048576 --ctx 1048576 --gen 32).
@@ -4816,7 +5162,7 @@ int main(int argc, char** argv) {
     if (cmd == "ident") return cmd_ident(e, prompts, first, gen > 0 ? gen : 4);
     if (cmd == "tprof") return cmd_tprof(e, prompts, gen > 0 ? gen : 1);
     if (cmd == "ident2") return cmd_ident2(e, prompts, first, gen > 0 ? gen : 60);
-    if (cmd == "spec2") return cmd_spec2(e, prompts, first, max_prompts, gen > 0 ? gen : 128, predict_arg, no_mtp_arg, no_look_arg, no_pred_arg);
+    if (cmd == "spec2") return cmd_spec2(e, prompts, first, max_prompts, gen > 0 ? gen : 128, predict_arg, no_mtp_arg, no_look_arg, no_pred_arg, out);
     if (cmd == "kbench") {
         // kbench: time launch_expert_pairs for T tokens x 10 experts of one codec pair class (all layers' slabs are resident in FULL mode)
         if (!e.tier.full) {
@@ -5072,7 +5418,7 @@ int main(int argc, char** argv) {
                         e.mtp.cycles ? (double)e.mtp.emitted / (double)e.mtp.cycles : 0.0);
             std::fflush(stdout);
         }
-        std::printf("SPEC phases of the last prompt: draft %.1f ms, verify %.1f ms, post %.1f ms per cycle (%llu cycles)\n", 1e3 * e.mtp.t_draft / std::max<uint64_t>(1, e.mtp.cycles), 1e3 * e.mtp.t_verify / std::max<uint64_t>(1, e.mtp.cycles), 1e3 * e.mtp.t_post / std::max<uint64_t>(1, e.mtp.cycles), (unsigned long long)e.mtp.cycles);
+        std::printf("SPEC phases of the last prompt: draft %.1f ms, verify %.1f ms, post %.1f ms per cycle (%llu cycles), depth cap %d (%s)\n", 1e3 * e.mtp.t_draft / std::max<uint64_t>(1, e.mtp.cycles), 1e3 * e.mtp.t_verify / std::max<uint64_t>(1, e.mtp.cycles), 1e3 * e.mtp.t_post / std::max<uint64_t>(1, e.mtp.cycles), (unsigned long long)e.mtp.cycles, e.mtp.depth_cap, e.mtp.depth_adaptive ? "adaptive" : "fixed");
         std::printf("SPEC TOTAL plain %.1f tok/s, dmtp5 %.1f tok/s (x%.2f), prefix agreement %.1f%%\n", ntp / tp, nts / ts, (nts / ts) / (ntp / tp), 100.0 * same / std::max<uint64_t>(1, cmp));
         return 0;
     }

@@ -171,7 +171,20 @@ bool peer_plan_pool(const Pack& pack, uint64_t cap1, PeerPlan& out, std::string&
     out.owner.resize(pack.experts.size(), 0);
     std::vector<int> order(pack.experts.size());
     std::iota(order.begin(), order.end(), 0);
-    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return pack.experts[(size_t)a].p_hit > pack.experts[(size_t)b].p_hit; });
+    // A small / host-staged peer can be slower than GPU0 and shares the card with DMTP.  In that
+    // configuration sending the hottest experts to the peer puts its transport on the critical
+    // path of nearly every layer.  NCX_PEER_POOL_COLD=1 instead parks cold experts there and
+    // leaves all hot experts in GPU0's dynamic pool; routing and greedy results are unchanged.
+    const bool cold_first = std::getenv("NCX_PEER_POOL_COLD") && std::atoi(std::getenv("NCX_PEER_POOL_COLD")) != 0;
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+        const auto& xa = pack.experts[(size_t)a];
+        const auto& xb = pack.experts[(size_t)b];
+        if (cold_first) {
+            if (xa.p_hit != xb.p_hit) return xa.p_hit < xb.p_hit;
+            return xa.bytes > xb.bytes;
+        }
+        return xa.p_hit > xb.p_hit;
+    });
     for (int g : order) {
         const uint64_t bytes = (pack.experts[(size_t)g].bytes + 255ull) & ~255ull;
         if (bytes > cap1 - out.bytes[1]) continue;
