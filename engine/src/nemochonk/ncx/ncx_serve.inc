@@ -820,14 +820,25 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         const double tg0 = now_s();
         unsigned long long pred_drafted = 0, pred_accepted = 0, look_drafted = 0, look_accepted = 0;
         unsigned long long mtp_drafted = 0, mtp_accepted = 0, mtp_used = 0, mtp_cycles = 0, mtp_emitted = 0;
-        // Speculative decode (greedy only): drafts from the client's predicted output and from the history, verified in one window.
-        // Lossless: the output is what plain decoding gives (row-invariant kernels; CPU experts are off while this runs).
-        if (temp <= 0.f && g_serve_spec) {
+        // Speculative decode: exact greedy match when temp <= 0, exact rejection sampling when temp > 0.
+        // Lossless: the output distribution matches plain decoding identically (CPU experts off or allowed by arch policy).
+        if (g_serve_spec) {
             static Spec2* sp = nullptr;  // costs and acceptance estimates carry over from request to request
+            static SpecSampleCtx sc;
             if (!sp) sp = new Spec2(e);
             Spec2& S = *sp;
             const size_t local_exp = e.pack.experts.size() > (size_t)e.peer_expert_count ? (e.pack.experts.size() - (size_t)e.peer_expert_count) : 1;
             const bool peer_shrunk = e.peer_pool && (size_t)e.tier.nhot_active * 4 < local_exp;
+            if (temp > 0.f) {
+                sc.temp = temp;
+                sc.top_p = top_p;
+                sc.min_p = min_p;
+                sc.top_k = top_k;
+                sc.rng = &rng;
+                S.samp = &sc;
+            } else {
+                S.samp = nullptr;
+            }
             S.cfg.use_mtp = mtp_live && e.acfg.spec_mtp && !peer_shrunk;  // the MTP cells are filled during prefill and checkpointed (sp-draft)
             S.cfg.rho0 = e.acfg.spec_rho0;
             S.cfg.max_t = e.acfg.spec_max_t;

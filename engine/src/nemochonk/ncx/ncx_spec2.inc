@@ -209,9 +209,108 @@ struct Spec2Cfg {
     double mtp_margin = 0.015;   // MTP draft must beat a plain step by this much; NCX_SPEC_MTPMARGIN
 };
 
+struct SpecSampleCtx {
+    float temp = 0.f;
+    float top_p = 1.f;
+    float min_p = 0.005f;
+    int top_k = 0;
+    std::mt19937_64* rng = nullptr;
+    std::vector<float> row;
+    std::vector<int> idx;
+};
+
+// Exact lossless speculative sampling step for one logits row (Leviathan 2023, point-proposal q = 1_{x == draft_tok}).
+// Matches ncx_sample filtering (top_k, temp, min_p, top_p) exactly.
+// If draft_tok >= 0: accepts draft_tok with prob p(draft_tok); else samples from p(x) / (1 - p(draft_tok)) for x != draft_tok.
+// Total marginal distribution of the output token equals p(x) identically.
+static int ncx_spec_sample_row(SpecSampleCtx& sc, int draft_tok, bool& accepted) {
+    const int NC = 512;
+    const auto& lg = sc.row;
+    const size_t V = lg.size();
+    if (sc.idx.size() != V) {
+        sc.idx.resize(V);
+    }
+    for (size_t i = 0; i < V; ++i) sc.idx[i] = (int)i;
+    auto safe_lg = [&](int id) -> float {
+        const float v = lg[(size_t)id];
+        return std::isfinite(v) ? v : -1e30f;
+    };
+    std::partial_sort(sc.idx.begin(), sc.idx.begin() + NC, sc.idx.end(),
+                      [&](int a, int b) { return safe_lg(a) > safe_lg(b); });
+    int n = NC;
+    if (sc.top_k > 0) n = std::min(n, sc.top_k);
+    double p[NC];
+    const double mx = safe_lg(sc.idx[0]);
+    double sum = 0.0;
+    for (int i = 0; i < n; ++i) {
+        p[i] = std::exp((safe_lg(sc.idx[(size_t)i]) - mx) / sc.temp);
+        sum += p[i];
+    }
+    if (!(sum > 0.0) || !std::isfinite(sum)) {
+        accepted = (draft_tok >= 0 && sc.idx[0] == draft_tok);
+        return sc.idx[0];
+    }
+    for (int i = 0; i < n; ++i) p[i] /= sum;
+    int keep = n;
+    if (sc.min_p > 0.0f) {
+        for (int i = 0; i < n; ++i) {
+            if (p[i] < sc.min_p * p[0]) { keep = i; break; }
+        }
+    }
+    if (sc.top_p < 1.0f) {
+        double c = 0.0;
+        for (int i = 0; i < keep; ++i) {
+            c += p[i];
+            if (c >= sc.top_p) { keep = i + 1; break; }
+        }
+    }
+    double tot = 0.0;
+    for (int i = 0; i < keep; ++i) tot += p[i];
+    if (!(tot > 0.0) || !std::isfinite(tot)) {
+        accepted = (draft_tok >= 0 && sc.idx[0] == draft_tok);
+        return sc.idx[0];
+    }
+    // Normalized target distribution p_norm[i] = p[i] / tot for i in [0, keep)
+    if (draft_tok >= 0) {
+        int d_pos = -1;
+        for (int i = 0; i < keep; ++i) {
+            if (sc.idx[(size_t)i] == draft_tok) { d_pos = i; break; }
+        }
+        const double pd = (d_pos >= 0) ? (p[d_pos] / tot) : 0.0;
+        const double u = std::uniform_real_distribution<double>(0.0, 1.0)(*sc.rng);
+        if (u < pd) {
+            accepted = true;
+            return draft_tok;
+        }
+        // Rejected: sample from residual p(x) / (1 - p(draft_tok)) for x != draft_tok
+        accepted = false;
+        const double rem_tot = (d_pos >= 0) ? (tot - p[d_pos]) : tot;
+        if (!(rem_tot > 0.0) || !std::isfinite(rem_tot)) {
+            return draft_tok;
+        }
+        double r = std::uniform_real_distribution<double>(0.0, rem_tot)(*sc.rng), c = 0.0;
+        int fallback = -1;
+        for (int i = 0; i < keep; ++i) {
+            if (i == d_pos) continue;
+            if (fallback < 0) fallback = sc.idx[(size_t)i];
+            c += p[i];
+            if (r <= c) return sc.idx[(size_t)i];
+        }
+        return (fallback >= 0) ? fallback : sc.idx[0];
+    }
+    accepted = false;
+    double r = std::uniform_real_distribution<double>(0.0, tot)(*sc.rng), c = 0.0;
+    for (int i = 0; i < keep; ++i) {
+        c += p[i];
+        if (r <= c) return sc.idx[(size_t)i];
+    }
+    return sc.idx[0];
+}
+
 struct Spec2 {
     Engine& e;
     Spec2Cfg cfg;
+    SpecSampleCtx* samp = nullptr;  // non-null when temperature > 0 (exact speculative rejection sampling)
     // history (prompt + committed tokens, the newest one is y_cur = not yet fed)
     std::vector<int> H;
     size_t gen_start = 0;
@@ -660,16 +759,39 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
     if (K == 0) {
         e.forward(vt.data(), 1);
         e.logits(0, 1);
-        am[0] = e.argmax_row0();
+        if (S.samp) {
+            if (S.samp->row.size() != (size_t)VOCAB) S.samp->row.resize((size_t)VOCAB);
+            CK(cudaMemcpy(S.samp->row.data(), e.d_logits, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
+            bool dummy = false;
+            am[0] = ncx_spec_sample_row(*S.samp, -1, dummy);
+        } else {
+            am[0] = e.argmax_row0();
+        }
     } else {
         e.record_hist = true;
         e.forward(vt.data(), K + 1);
         e.record_hist = false;
         e.logits(0, K + 1);
-        e.argmax_rows(K + 1, am);
+        if (!S.samp) e.argmax_rows(K + 1, am);
     }
     int n_acc = 0;
-    while (n_acc < K && am[n_acc] == chain[(size_t)n_acc]) ++n_acc;
+    if (K > 0 && S.samp) {
+        if (S.samp->row.size() != (size_t)VOCAB) S.samp->row.resize((size_t)VOCAB);
+        for (int j = 0; j < K; ++j) {
+            CK(cudaMemcpy(S.samp->row.data(), e.d_logits + (size_t)j * VOCAB, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
+            bool ok = false;
+            am[j] = ncx_spec_sample_row(*S.samp, chain[(size_t)j], ok);
+            if (ok) ++n_acc;
+            else break;  // stop copying later rows as soon as a draft rejects
+        }
+        if (n_acc == K) {
+            CK(cudaMemcpy(S.samp->row.data(), e.d_logits + (size_t)K * VOCAB, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
+            bool dummy = false;
+            am[K] = ncx_spec_sample_row(*S.samp, -1, dummy);
+        }
+    } else {
+        while (n_acc < K && am[n_acc] == chain[(size_t)n_acc]) ++n_acc;
+    }
     // an accepted draft that is an EOS ends the answer there; and no more than the budget may be committed: roll the state back to that row, so the engine state
     // (position, recurrent state) is exactly what a plain run has at the end (the EOS is never fed). The bonus is am[n_acc] == that draft.
     for (int j = 0; j < n_acc; ++j) if (chain[(size_t)j] == EOS) { n_acc = j; break; }
@@ -689,6 +811,7 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
         emitted.push_back(am[n_acc]);
         if (am[n_acc] == EOS) stop = true;
     }
+
     // accounting + estimates
     S.st.emitted += emitted.size();
     if (K == 0) ++S.st.plain;
