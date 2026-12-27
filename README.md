@@ -25,6 +25,69 @@
 
 **Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
 
+---
+
+## Fork Optimizations (`dankfir/Strata` · Dual-GPU Windows WDDM)
+
+Based on upstream **`v0.2.44` / engine `0.1.96`**, this fork adds lossless dual-GPU (`--peer-pool`) and Windows WDDM optimizations for asymmetric non-P2P setups (tested on **Windows 11 · RTX 3080 20 GB + RTX 3070 8 GB (PCIe 4.0 x4, no P2P) · i5-13600KF · 32 GB DDR5 · CUDA 13.3**):
+
+### Key Changes
+1. **Opt-in Peer-Pool Direct Mailbox Graph (`NCX_PEER_POOL_DIRECT=1`)** — Upstream PR [#11351](https://github.com/Niko1221/Strata/pull/11351) (`fast_track_ready`)
+   - Allows `--peer-pool` mode to opt into the pinned-memory mailbox CUDA Graph on GPU1 during decode (`T <= 8`), cutting Windows WDDM host-staging launch overhead.
+2. **Dual-GPU `pp_begin` + Layer-Major `prefill_super` (32K Super-Batch) with Double-Buffered GPU1 Overlap** — Upstream PR [#11905](https://github.com/Niko1221/Strata/pull/11905)
+   - Unlocks borrowed `4096`-token chunks and up to `32,768`-token (`S=8`) layer-major super-batches in `--peer-pool` mode.
+   - Double-buffers `PeerExperts` landing/staging buffers (`d_yp0_[2]`, `h_disp_[2]`, `h_ret_[2]`) with early B1 dispatch and FP64 order-invariant peer accumulation (`k_accum_peer_f64`), reducing PCIe expert uploads by **> 5×** with zero extra GPU1 VRAM.
+3. **Auto `keep_homeless` in `--peer-pool` Mode** — Included in PR [#11905](https://github.com/Niko1221/Strata/pull/11905)
+   - Prevents LRU/heat eviction from evicting VRAM-only (`HOME_PACK`) experts that have no host RAM backup, eliminating continuous `770–900 MB/s` SSD thrashing during multi-turn 50K–133K prefills.
+4. **Chunked Pinned RAM (`NCX_PIN_CHUNK_MIB=512`)**
+   - Allocates pinned host RAM in 512 MiB chunks so Windows WDDM reliably locks `10–13 GiB` of non-VRAM experts without hitting single-allocation ceilings.
+
+### Measured Benchmarks (`NemoChonk-Nano-95B-A7B-Compact.strata` + `DMTP-5`, 128K–512K ctx)
+
+#### 1. Long-Context Prefill & PCIe Traffic (56,998 tokens, high-diversity code + Chinese needle-in-a-haystack, `--tmax 512`)
+
+| Configuration | Chunk / Super-Batch | Prefill Speed | Total Wall | PCIe Expert Upload | Disk Read | Decode Speed | Needle Retrieval |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Baseline (`--tmax 256`, before `keep_homeless`) | 256 / 256 | ~181–381 t/s* | — | — | 770–899 MB/s | ~71–81 t/s | — |
+| `pp_begin` `S=1` (`NCX_PP_LM=0`) | 4,096 / 4,096 | 1,631.1 t/s | 36.57 s | 160.20 GiB (74,614 copies) | < 1 MB/s | 83.6 t/s | — |
+| `prefill_super` `S=8` (single-buffered GPU1) | 4,096 / 32,768 | 2,059.2 t/s | 29.26 s | 30.57 GiB (14,518 copies) | < 1 MB/s | 75.7 t/s | Exact (`ALPHA_9941` / `OMEGA_7732`) |
+| **`prefill_super` `S=8` (double-buffered GPU1 + B1 early dispatch)** | **4,096 / 32,768** | **2,107.4 t/s** | **28.46 s** | **30.35 GiB (14,412 copies, 5.28× less)** | **< 1 MB/s** | **85.6–96.8 t/s** | **Exact (`ALPHA_9941` / `OMEGA_7732`)** |
+
+*\*Measured on 63K–133K real Chinese novel prompts before enabling `NCX_KEEP_HOMELESS=1` and `pp_begin`.*
+
+#### 2. Decode Throughput (Dual-GPU `3080 20G + 3070 8G`, 512K Elastic KV + DMTP-5)
+
+| Scenario | Before Optimization | After Optimization |
+| --- | ---: | ---: |
+| 6-prompt greedy `spec2` (6/6 identical) | ~40.5–45.1 t/s | **99.1–105.0 t/s** |
+| Complex Chinese logic puzzle (`temp=0.0`) | ~40.5 t/s | **93.6–103.1 t/s** |
+| Non-greedy sampling (`temp=0.6–1.0`, lossless `NCX_SPEC_SAMPLED=1`) | ~55 t/s | **88.4–92.5 t/s** |
+| 41K mixed Chinese/English prompt (`--tmax 512`) | — | **1,690 t/s prefill · 96.8 t/s decode** |
+
+### Recommended Configuration (32 GB System RAM · 20 GB + 8 GB Dual-GPU)
+
+```text
+Args:
+  serve --model NemoChonk-Nano-95B-A7B-Compact.strata \
+        --peer-device 1 --peer-pool --cpu-experts 8 \
+        --tmax 512 --ctx 524288 --spec 1 --ram-gib 13 \
+        --dmtp5 NemoChonk-Nano-95B-A7B-DMTP5.strata \
+        --vision NemoChonk-Nano-95B-A7B-Vision.strata --vision-mode cpu
+
+Env:
+  NCX_PEER_POOL_DIRECT=1
+  NCX_PIN_CHUNK_MIB=512
+  NCX_PAGEABLE_RAM_GIB=2
+  NCX_KEEP_HOMELESS=1
+  NCX_SPEC_SAMPLED=1
+  NCX_MTP_DEPTH=3
+  NCX_MTP_HOT_EXPERTS=256
+  NCX_MTP_VERIFY_OVERLAP=1
+  NCX_POOL_HEAT=1
+```
+
+---
+
 ## Models
 
 <details>
