@@ -55,6 +55,7 @@ public:
     bool p2p() const { return p2p_; }
     int dev0() const { return dev0_; }
     int dev1() const { return dev1_; }
+    int tmax() const { return tmax_; }
     uint64_t shard_bytes(int r) const { return shard_bytes_[r]; }
     double peer_wait_ms() const { return 0; }
 
@@ -67,6 +68,9 @@ public:
     // 3) on st0 when the routed output is needed: wait for the peer rows and combine (bit-identical order to the single GPU path)
     void finish(int moe_slot, int T, const int32_t* d_ids0, const float* d_wts0, const ExpertScratch& xs0, __nv_bfloat16* d_z_out,
                 cudaStream_t st0);
+    // ---- super-batch FP64 accumulation (prefill_super): slice <= tmax() overlapped with GPU0 ----
+    void start_slice(int moe_slot, int tc, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, float clamp, cudaStream_t st0);
+    void finish_slice_f64(int moe_slot, int tc, const int32_t* d_ids0, const float* d_wts0, double* d_zacc0, cudaStream_t st0);
 
     // ---- direct mode (decode, T <= 8): no events, no host calls per layer. The two cards hand over through a mailbox in pinned
     // host memory and poll its flags from inside kernels, so the whole decode step is CUDA-graph capturable on both cards

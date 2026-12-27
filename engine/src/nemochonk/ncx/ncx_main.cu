@@ -3532,7 +3532,6 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
         : (double)arch.vram_bytes / 1073741824.0;
     if (!std::getenv("NCX_PP_CHUNK") && eff_vram_gib < 7.5) return tmax;
     if (tmax <= 8 || !pp_cls_ok("NCX_PP_CHUNK") || tier.full || !taps_dir.empty() || sub_cb || tier.nhot_active < 8) return tmax;
-    if (peer) allow_super = false;
     if (n_tokens <= tmax && pp_max <= tmax) return tmax;
     if (n_tokens < 2048 && n_tokens <= tmax) return tmax;
     const bool small_vram = eff_vram_gib < 10.5;
@@ -3655,7 +3654,9 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
                 const size_t g = m * NEXP + (size_t)e;
                 ncx::ExpDesc d = h_tab_meta[g];
                 const int r = tier.res[g];
-                if (r >= 0 && r < tier.nhot_active) {
+                if (peer && peer_own1[g]) {
+                    d.base = nullptr;
+                } else if (r >= 0 && r < tier.nhot_active) {
                     d.base = tier.d_pool + tier.slot_off[(size_t)r];
                 } else {
                     d.base = nullptr;
@@ -4085,6 +4086,26 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
         }
 #endif
         const ncx::ExpDesc* d_tab_res = d_pp_res_tab + (size_t)l.moe_slot * NEXP;
+        int peer_off = 0, zacc_ready = 0;
+        bool peer_inflight = false;
+        const int peer_step = peer ? peer->tmax() : 0;
+        auto peer_kick = [&]() {
+            if (!peer || peer_inflight || peer_off >= M_tot) return;
+            const int tc = std::min(peer_step, M_tot - peer_off);
+            peer->start_slice(l.moe_slot, tc, d_lm_ids + (size_t)peer_off * TOPK, d_lm_latent + (size_t)peer_off * LAT, CLAMP, st);
+            peer_inflight = true;
+        };
+        auto peer_drain_one = [&]() {
+            if (!peer || !peer_inflight) return;
+            const int tc = std::min(peer_step, M_tot - peer_off);
+            if (peer_off + tc > zacc_ready) return;
+            peer->finish_slice_f64(l.moe_slot, tc, d_lm_ids + (size_t)peer_off * TOPK, d_lm_wts + (size_t)peer_off * TOPK,
+                                   d_lm_zacc + (size_t)peer_off * LAT, st);
+            peer_off += tc;
+            peer_inflight = false;
+            peer_kick();
+        };
+        peer_kick();
         for (int c = 0; c < S; ++c) {
             const int off = chunks[(size_t)c].off;
             const int Tc = chunks[(size_t)c].len;
@@ -4093,6 +4114,8 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
             ncx::launch_expert_pairs(d_tab_res, d_lm_ids + (size_t)off * TOPK, nullptr, Tc * TOPK, TOPK, CLAMP, d_e8p, xs, st);
             ncx::launch_expert_combine_accum_f64(d_tab_res, d_lm_ids + (size_t)off * TOPK, xs.y, d_lm_wts + (size_t)off * TOPK,
                                                  Tc, TOPK, d_lm_zacc + (size_t)off * LAT, true, st);
+            zacc_ready = off + Tc;
+            peer_drain_one();
         }
         pmark("super_res");
 #if defined(STRATA_USE_HIP)
@@ -4115,10 +4138,12 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
                 ncx::launch_expert_pairs(d_tab_g, d_lm_ids + (size_t)off * TOPK, nullptr, Tc * TOPK, TOPK, CLAMP, d_e8p, xs, st);
                 ncx::launch_expert_combine_accum_f64(d_tab_g, d_lm_ids + (size_t)off * TOPK, xs.y, d_lm_wts + (size_t)off * TOPK,
                                                      Tc, TOPK, d_lm_zacc + (size_t)off * LAT, false, st);
+                peer_drain_one();
             }
             CK(cudaEventRecord(ev_comp[h], st));
             issue_stg();  // inter-layer prefetch: immediately queues gi+2 (next group of this layer or layer l+1)
         }
+        while (peer_inflight) peer_drain_one();
         if ((size_t)NEXP > off_cnt) tier.hits += (size_t)NEXP - off_cnt;
         pmark("super_stg");
         // B3 = up projection + shared expert + wide write for all S chunks
