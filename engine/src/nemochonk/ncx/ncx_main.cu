@@ -2236,14 +2236,15 @@ void Engine::alloc_row_scratch(size_t T) {
         // When shortcut_overlap is off (or in pp_begin where T > 8), mixer + shared/dense intermediates and routed-expert
         // intermediates never execute concurrently on `st`. Note xs.y stays outside the alias on steady decode scratch so
         // pp.early can hold resident outputs across the mixer; inside pp_begin (pp.early == false) xs.y aliases too.
-        if (!pp_aliasing) xs.y = dalloc<float>(T * TOPK * LAT);
+        const bool alias_xs_y = pp_aliasing && !peer;
+        if (!alias_xs_y) xs.y = dalloc<float>(T * TOPK * LAT);
         const size_t after_perm = arena_used;
         arena_used = mix_ffn_base;
         xs.h = skip_xs_ha ? nullptr : dalloc<float>(T * TOPK * IDIM);
         xs.a = xs.h;
         xs.aq = dalloc<int8_t>((size_t)T * TOPK * aq_stride);
         xs.as = dalloc<float>((size_t)T * TOPK * 32);
-        if (pp_aliasing) xs.y = dalloc<float>(T * TOPK * LAT);
+        if (alias_xs_y) xs.y = dalloc<float>(T * TOPK * LAT);
         const size_t exp_end = arena_used;
         if (exp_end > mix_ffn_end) {
             // Re-place the small permanent buffers above max(mix_ffn_end, exp_end) so they never overlap xs.*.
@@ -2256,7 +2257,7 @@ void Engine::alloc_row_scratch(size_t T) {
             d_znorm = dalloc<bf16>(T * LAT);
             xs.zp = dalloc<float>(T * LAT);
             xs.zh = dalloc<float>(T * LAT);
-            if (!pp_aliasing) xs.y = dalloc<float>(T * TOPK * LAT);
+            if (!alias_xs_y) xs.y = dalloc<float>(T * TOPK * LAT);
         } else {
             arena_used = after_perm;
         }
@@ -3341,7 +3342,7 @@ void Engine::setup_experts() {
     {
         const char* kh = std::getenv("NCX_KEEP_HOMELESS");
         keep_homeless = kh ? (std::atoi(kh) != 0)
-                           : (!peer && (tier.pin_bytes + tier.pageable_bytes < n4_local) && tier.nhot > 64);
+                           : ((tier.pin_bytes + tier.pageable_bytes < n4_local) && tier.nhot > 64);
     }
     const int hot_slots = tier.nhot;
     const int n_seed = std::min(hot_slots, (int)order.size());
@@ -3530,7 +3531,8 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
         ? std::min((double)arch.vram_bytes / 1073741824.0, vram_cap_gib)
         : (double)arch.vram_bytes / 1073741824.0;
     if (!std::getenv("NCX_PP_CHUNK") && eff_vram_gib < 7.5) return tmax;
-    if (tmax <= 8 || !pp_cls_ok("NCX_PP_CHUNK") || tier.full || peer || !taps_dir.empty() || sub_cb || tier.nhot_active < 8) return tmax;
+    if (tmax <= 8 || !pp_cls_ok("NCX_PP_CHUNK") || tier.full || !taps_dir.empty() || sub_cb || tier.nhot_active < 8) return tmax;
+    if (peer) allow_super = false;
     if (n_tokens <= tmax && pp_max <= tmax) return tmax;
     if (n_tokens < 2048 && n_tokens <= tmax) return tmax;
     const bool small_vram = eff_vram_gib < 10.5;

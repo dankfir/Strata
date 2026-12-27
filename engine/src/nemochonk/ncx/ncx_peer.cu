@@ -536,15 +536,8 @@ bool PeerExperts::upload(const Pack& pack, const PeerPlan& plan, int first_rank,
     return true;
 }
 
-void PeerExperts::dispatch(int slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, float clamp, cudaStream_t st0) {
+void PeerExperts::dispatch_slice(int slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, float clamp, cudaStream_t st0) {
     const size_t nid = (size_t)T * 10 * 4, nlat = (size_t)T * 768 * 2, ny = (size_t)T * 10 * 768 * 4;
-    if (use_direct(T)) {
-        Mailbox* mb0 = nullptr;
-        PCK_FATAL(cudaHostGetDevicePointer((void**)&mb0, mb_, 0));
-        k_pm_send<<<1, 256, 0, st0>>>(mb0, d_c0_, d_ids0, (const uint16_t*)d_lat0, T);
-        if (timing_) { if (!tev_[0][slot]) { cudaEventCreate(&tev_[0][slot]); cudaEventCreate(&tev_[1][slot]); } cudaEventRecord(tev_[0][slot], st0); }
-        return;
-    }
     // dev0: hand the inputs over
     if (!p2p_) {
         PCK_FATAL(cudaMemcpyAsync(h_disp_, d_ids0, nid, cudaMemcpyDeviceToHost, st0));
@@ -585,6 +578,19 @@ void PeerExperts::dispatch(int slot, int T, const int32_t* d_ids0, const __nv_bf
     }
 }
 
+void PeerExperts::dispatch(int slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, float clamp, cudaStream_t st0) {
+    if (use_direct(T)) {
+        Mailbox* mb0 = nullptr;
+        PCK_FATAL(cudaHostGetDevicePointer((void**)&mb0, mb_, 0));
+        k_pm_send<<<1, 256, 0, st0>>>(mb0, d_c0_, d_ids0, (const uint16_t*)d_lat0, T);
+        if (timing_) { if (!tev_[0][slot]) { cudaEventCreate(&tev_[0][slot]); cudaEventCreate(&tev_[1][slot]); } cudaEventRecord(tev_[0][slot], st0); }
+        return;
+    }
+    last_lat0_ = d_lat0;
+    last_clamp_ = clamp;
+    dispatch_slice(slot, T > tmax_ ? tmax_ : T, d_ids0, d_lat0, clamp, st0);
+}
+
 void PeerExperts::run_local(int slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, float clamp, const uint8_t* d_e8p0,
                             ExpertScratch& xs0, cudaStream_t st0) {
     launch_expert_prep(d_lat0, T, xs0, st0);
@@ -602,10 +608,20 @@ void PeerExperts::finish(int slot, int T, const int32_t* d_ids0, const float* d_
         if (timing_ && tev_[1][slot]) cudaEventRecord(tev_[1][slot], st0);
         return;
     }
-    PCK_FATAL(cudaStreamWaitEvent(st0, p2p_ ? ev_out_ : ev_yp_, 0));
-    k_combine_peer<<<T, 256, 0, st0>>>(xs0.y, d_yp0_, d_ids0, d_wts0, d_own1_ + (size_t)slot * n_exp_, 10, d_z_out);
-    PCK_FATAL(cudaEventRecord(ev_merge_, st0));
-    merge_recorded_ = true;
+    for (int off = 0; off < T; off += tmax_) {
+        const int tc = (T - off) > tmax_ ? tmax_ : (T - off);
+        if (off > 0) {
+            dispatch_slice(slot, tc, d_ids0 + (size_t)off * 10, last_lat0_ + (size_t)off * 768, last_clamp_, st0);
+        }
+        PCK_FATAL(cudaStreamWaitEvent(st0, p2p_ ? ev_out_ : ev_yp_, 0));
+        k_combine_peer<<<tc, 256, 0, st0>>>(
+            xs0.y + (size_t)off * 10 * 768, d_yp0_,
+            d_ids0 + (size_t)off * 10, d_wts0 + (size_t)off * 10,
+            d_own1_ + (size_t)slot * n_exp_, 10,
+            d_z_out + (size_t)off * 768);
+        PCK_FATAL(cudaEventRecord(ev_merge_, st0));
+        merge_recorded_ = true;
+    }
 }
 
 }  // namespace ncx
