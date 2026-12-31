@@ -609,7 +609,7 @@ struct Engine {
     // measured on NVIDIA pool cards only (sp-pp-pool): the HIP builds keep the old prefill unless NCX_PP_CHUNK / NCX_PP_DEFER=1 ask for it
     int pp_max = []() { const char* v = std::getenv("NCX_PP_CHUNK"); return v ? std::atoi(v) : 0; }();
 #else
-    int pp_max = []() { const char* v = std::getenv("NCX_PP_CHUNK"); return v ? std::atoi(v) : 8192; }();  // 0 / <= Tmax: off
+    int pp_max = []() { const char* v = std::getenv("NCX_PP_CHUNK"); return v ? std::atoi(v) : 4096; }();  // 0 / <= Tmax: off (4096 beats 8192 on 20+8 GB WDDM dual-GPU)
 #endif
     bool pp_on = false;
 #if defined(STRATA_USE_HIP)
