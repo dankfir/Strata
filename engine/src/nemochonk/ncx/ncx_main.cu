@@ -3483,9 +3483,19 @@ bool Engine::ensure_kv_for(int tokens) {
     if (!kv_elastic) return true;
     const size_t need_kv = kv_arena.bytes_needed((size_t)tokens);
     if (need_kv > 0) {
-        const size_t margin = 128ull << 20;
         size_t fb = 0, tb = 0;
         ncx_mem_info(&fb, &tb);
+        size_t margin = 128ull << 20;
+        if (const char* vm = std::getenv("NCX_KV_MARGIN_MIB")) {
+            const double mib = std::atof(vm);
+            if (mib > 128.0) margin = (size_t)(mib * 1048576.0);
+        } else if (vram_cap_gib > 0.0) {
+            const double tb_gib = (double)tb / 1073741824.0;
+            if (tb_gib > vram_cap_gib) {
+                const size_t cap_margin = (size_t)((tb_gib - vram_cap_gib) * 1073741824.0);
+                if (cap_margin > margin) margin = cap_margin;
+            }
+        }
         if (fb < need_kv + margin && r4_extra_active) {
             evict_r4_extra();
             ncx_mem_info(&fb, &tb);
